@@ -38,6 +38,15 @@ interface RunRecord {
   seenTime: number;
   /** observed saved object, used to recognise the same saved run */
   seen: SavedRun | null;
+  /** fingerprints of saved runs already finalized as abandoned (a repeated or stale discard is ignored) */
+  closed?: string[];
+}
+
+/** Identity of a saved run for duplicate detection: its progress fields, without position. */
+function fingerprint(s: SavedRun | null | undefined): string {
+  if (!s) return "";
+  const o = s as Record<string, unknown>;
+  return JSON.stringify([o.mode ?? "", o.time ?? 0, o.kills ?? 0, o.deaths ?? 0, o.wave ?? 0, o.completedWave ?? 0, Array.isArray(o.shards) ? o.shards.length : 0, Array.isArray(o.taken) ? o.taken.length : 0, o.difficulty ?? ""]);
 }
 interface RunLog { v: 1; modes: Partial<Record<RunKind, RunRecord>> }
 const MODES: RunKind[] = ["story", "linear", "arena"];
@@ -208,7 +217,7 @@ export class HellvaultObsigama {
         const modes: RunLog["modes"] = {};
         for (const m of MODES) {
           const r = raw.modes[m] as Partial<RunRecord> | undefined;
-          if (r && typeof r === "object") modes[m] = { n: Number(r.n) || 1, finalized: Boolean(r.finalized), reportedMs: Number(r.reportedMs) || 0, seenTime: Number(r.seenTime) || 0, seen: null };
+          if (r && typeof r === "object") modes[m] = { n: Number(r.n) || 1, finalized: Boolean(r.finalized), reportedMs: Number(r.reportedMs) || 0, seenTime: Number(r.seenTime) || 0, seen: null, closed: Array.isArray(r.closed) ? r.closed.filter((x) => typeof x === "string").slice(-8) : [] };
         }
         this.log = { v: 1, modes };
       }
@@ -324,6 +333,9 @@ export class HellvaultObsigama {
         return;
       }
       if (r.finalized) return; // already finalized: never count a run twice
+      const fp = fingerprint(saved);
+      if ((r.closed ?? []).includes(fp)) return; // this saved run was already counted as abandoned
+      r.closed = [...(r.closed ?? []), fp].slice(-8);
       // the saved run clock is the durable active time; it is written by the game on every pause and save
       const total = Math.max(HellvaultObsigama.timeOf(saved), r.seen === saved ? r.seenTime : 0);
       const pending = Math.max(0, HellvaultObsigama.ms(total) - r.reportedMs);

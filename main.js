@@ -1587,6 +1587,11 @@ var HELLVAULT_OBSIGAMA = (() => {
   var DEFS = manifest.stats;
   var SUM = DEFS.filter((s) => (s.agg === "sum" || s.agg === "count") && !["runs", "playtime_ms", "arena_runs"].includes(s.id)).map((s) => s.id);
   var MAXS = DEFS.filter((s) => s.agg === "max" && !["lore_pages", "best_arena_wave"].includes(s.id)).map((s) => ({ id: s.id, max: s.max ?? Infinity }));
+  function fingerprint(s) {
+    if (!s) return "";
+    const o = s;
+    return JSON.stringify([o.mode ?? "", o.time ?? 0, o.kills ?? 0, o.deaths ?? 0, o.wave ?? 0, o.completedWave ?? 0, Array.isArray(o.shards) ? o.shards.length : 0, Array.isArray(o.taken) ? o.taken.length : 0, o.difficulty ?? ""]);
+  }
   var MODES = ["story", "linear", "arena"];
   var pages = (d) => d.progress.lore.filter((l) => l.startsWith("d")).length;
   var bestWave = (d) => d.records.reduce((m, r) => Math.max(m, r.wave || 0), 0);
@@ -1727,7 +1732,7 @@ var HELLVAULT_OBSIGAMA = (() => {
           const modes = {};
           for (const m of MODES) {
             const r = raw.modes[m];
-            if (r && typeof r === "object") modes[m] = { n: Number(r.n) || 1, finalized: Boolean(r.finalized), reportedMs: Number(r.reportedMs) || 0, seenTime: Number(r.seenTime) || 0, seen: null };
+            if (r && typeof r === "object") modes[m] = { n: Number(r.n) || 1, finalized: Boolean(r.finalized), reportedMs: Number(r.reportedMs) || 0, seenTime: Number(r.seenTime) || 0, seen: null, closed: Array.isArray(r.closed) ? r.closed.filter((x) => typeof x === "string").slice(-8) : [] };
           }
           this.log = { v: 1, modes };
         }
@@ -1827,6 +1832,9 @@ var HELLVAULT_OBSIGAMA = (() => {
           return;
         }
         if (r.finalized) return;
+        const fp = fingerprint(saved);
+        if ((r.closed ?? []).includes(fp)) return;
+        r.closed = [...r.closed ?? [], fp].slice(-8);
         const total = Math.max(_HellvaultObsigama.timeOf(saved), r.seen === saved ? r.seenTime : 0);
         const pending = Math.max(0, _HellvaultObsigama.ms(total) - r.reportedMs);
         r.finalized = true;

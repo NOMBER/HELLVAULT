@@ -143,3 +143,17 @@ test("game hooks: Start over reports the discarded saved run, loading a mode rep
   assert.match(src, /this\.noteRunView\(mode, saved, false\);/);
   assert.match(src, /onRunDiscarded: \(mode, saved\) => this\.plugin\.obsigama\?\.discardRun/);
 });
+
+test("a stale repeated discard after the new run started does not count the abandoned run twice", async () => {
+  const { plugin } = fakePlugin();
+  const d = data();
+  const b = await H().init(plugin, d);
+  b.viewRun("linear", null, false);
+  const run = saved("linear", 75, { kills: 3 });
+  b.discardRun(d, "linear", run);
+  b.viewRun("linear", null, false);
+  b.discardRun(d, "linear", run); // same saved run reported again
+  await settle();
+  assert.equal(JSON.stringify(sessions(b)), "[75000]");
+  b.client.destroy();
+});
