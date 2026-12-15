@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased: OBSIGAMA SDK 0.2.0 (draft)
+
+- Update the vendored OBSIGAMA SDK from 0.1.0 to 0.2.0, copied from NOMBER/ObsiGama commit `71c832007151de855eb04f3a876d95d548e329fe`. SDK 0.2.0 is not published as a stable release.
+- Fix: in SDK 0.1.x, runs played before the game was first connected to an OBSIGAMA account could be dropped from the queue when the first snapshot was sent, so those runs and their play time never reached the profile. SDK 0.2.0 keeps them.
+- Saves, achievements, statistics and the OBSIGAMA sync file are kept when updating. Results already synced are not sent again.
+
+### Results without an account and "Add to @user"
+
+Results that were waiting in the queue of SDK 0.1.x have no reliable account, so after the update they are kept as **not assigned to an account**. The same applies to results played while sync was off, while signed out, or while another account was signed in.
+
+- They are never sent automatically to the next account that signs in.
+- If this game was never connected to an account before, they are offered in the OBSIGAMA consent dialog, which names the account and the number of results.
+- Otherwise open **Settings → HELLVAULT** and press **Add to @user** (Russian: **«Добавить в @user»**) next to "Results not assigned to an account". Only then are they added to the account shown.
+- Runs and play time lost by earlier SDK 0.1.x versions cannot be restored, because no reliable original events remain. Earlier statistics of some accounts may therefore be incomplete.
+
 ## 1.2.0
 
 - Add three original synthesized soundtracks with independent music volume.
