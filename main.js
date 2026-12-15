@@ -1587,6 +1587,7 @@ var HELLVAULT_OBSIGAMA = (() => {
   var DEFS = manifest.stats;
   var SUM = DEFS.filter((s) => (s.agg === "sum" || s.agg === "count") && !["runs", "playtime_ms", "arena_runs"].includes(s.id)).map((s) => s.id);
   var MAXS = DEFS.filter((s) => s.agg === "max" && !["lore_pages", "best_arena_wave"].includes(s.id)).map((s) => ({ id: s.id, max: s.max ?? Infinity }));
+  var MODES = ["story", "linear", "arena"];
   var pages = (d) => d.progress.lore.filter((l) => l.startsWith("d")).length;
   var bestWave = (d) => d.records.reduce((m, r) => Math.max(m, r.wave || 0), 0);
   var HellvaultObsigama = class _HellvaultObsigama {
@@ -1596,11 +1597,17 @@ var HELLVAULT_OBSIGAMA = (() => {
       __publicField(this, "base", {});
       /** Active simulation time not yet reported to the SDK, in milliseconds. */
       __publicField(this, "activeMs", 0);
+      __publicField(this, "runStore", null);
+      __publicField(this, "log", { v: 1, modes: {} });
+      /** The mode of the run that is loaded in the open view and may be played; null when no view shows a run. */
+      __publicField(this, "current", null);
+      __publicField(this, "logWrites", Promise.resolve());
     }
     /** VaultShardsPlugin.onload(), right after `this.data = mergeData(...)`. Never throws. */
     static async init(plugin, data) {
       const me = new _HellvaultObsigama();
       me.client = await SClient.create({ plugin, manifest });
+      await me.loadRunLog(plugin);
       me.client.importTotals(_HellvaultObsigama.totals(data));
       me.rebase(data);
       me.client.on("badge", (b) => new import_obsidian.Notice(`\u0417\u043D\u0430\u0447\u043E\u043A OBSIGAMA: ${b.name}`, 6e3));
@@ -1619,6 +1626,12 @@ var HELLVAULT_OBSIGAMA = (() => {
       return { stats, best, achievements: d.progress.achievements };
     }
     /** After "reset all progress" in the settings tab: start counting from the new (empty) data. */
+    /** "Reset all progress" deletes the saved runs: they are dropped without a session. */
+    resetRuns() {
+      for (const m of MODES) this.log.modes[m] = { n: (this.log.modes[m]?.n ?? 0) + 1, finalized: true, reportedMs: 0, seenTime: 0, seen: null };
+      this.current = null;
+      this.saveRunLog();
+    }
     rebase(d) {
       this.flushActiveTime();
       this.base = { ...d.progress.stats };
@@ -1646,6 +1659,7 @@ var HELLVAULT_OBSIGAMA = (() => {
     }
     /** Record unfinished active time without creating a run or making a network request. */
     flushActiveTime() {
+      this.observeCurrent();
       let remaining = this.takeActiveTime();
       const maxDelta = 144e5;
       while (remaining > 0) {
@@ -1662,13 +1676,25 @@ var HELLVAULT_OBSIGAMA = (() => {
      * One lightweight request when "Подключить к OBSIGAMA" is on; otherwise it is only queued locally.
      */
     endRun(d, kind, run) {
+      const m = MODES.includes(kind) ? kind : "story";
+      const r = this.rec(m);
+      if (r.finalized) {
+        this.flushActiveTime();
+        for (const [id, v] of Object.entries(this.collect(d))) this.client.reportStat(id, v);
+        return;
+      }
+      r.finalized = true;
       let activeMs = this.takeActiveTime();
       while (activeMs > 144e5) {
         this.client.reportStat("playtime_ms", 144e5);
         activeMs -= 144e5;
       }
       const stats = { ...this.collect(d), runs: 1, playtime_ms: activeMs };
-      const durationMs = Number.isFinite(run.time) ? Math.max(0, Math.min(Math.round(run.time * 1e3), 864e5)) : 0;
+      const totalMs = Number.isFinite(run.time) ? _HellvaultObsigama.ms(run.time) : 0;
+      const durationMs = Math.max(0, totalMs - r.reportedMs);
+      r.reportedMs = totalMs;
+      r.seenTime = Number.isFinite(run.time) ? Math.max(0, run.time) : 0;
+      this.saveRunLog();
       const scores = {};
       if (kind === "arena") {
         stats.arena_runs = 1;
@@ -1680,8 +1706,139 @@ var HELLVAULT_OBSIGAMA = (() => {
     }
     /** ShardsView.onClose(): progress made in an unfinished run is queued (no network, not counted as a run). */
     flushPartial(d) {
+      this.observe(_HellvaultObsigama.currentSaved(d, this.current));
       this.flushActiveTime();
       for (const [id, v] of Object.entries(this.collect(d))) this.client.reportStat(id, v);
+    }
+    // ---------- Run sessions: victory / defeat / abandoned ----------
+    //
+    // A HELLVAULT run is saved per mode and can be continued later, so leaving a run (menu, closing the tab, closing
+    // or crashing Obsidian) does not end it. A run gets exactly one session when it really ends:
+    //   victory   - story win (first time) or linear path win
+    //   defeat    - arena death
+    //   abandoned - the saved unfinished run is discarded with "Start over"
+    // The session duration is the run's own clock (run.time), which counts only active play and survives restarts.
+    // The record in obsigama-runs.json makes sure a run is finalized only once, also across restarts.
+    async loadRunLog(plugin) {
+      try {
+        this.runStore = pluginFileStorage(plugin, "obsigama-runs.json");
+        const raw = await this.runStore.load();
+        if (raw && raw.v === 1 && raw.modes && typeof raw.modes === "object") {
+          const modes = {};
+          for (const m of MODES) {
+            const r = raw.modes[m];
+            if (r && typeof r === "object") modes[m] = { n: Number(r.n) || 1, finalized: Boolean(r.finalized), reportedMs: Number(r.reportedMs) || 0, seenTime: Number(r.seenTime) || 0, seen: null };
+          }
+          this.log = { v: 1, modes };
+        }
+      } catch (e) {
+        console.warn("[HELLVAULT] OBSIGAMA run log", e);
+      }
+    }
+    saveRunLog() {
+      const store = this.runStore;
+      if (!store) return;
+      const copy = JSON.parse(JSON.stringify(this.log));
+      this.logWrites = this.logWrites.then(() => store.save(copy)).catch((e) => console.warn("[HELLVAULT] OBSIGAMA run log save", e));
+    }
+    rec(mode) {
+      let r = this.log.modes[mode];
+      if (!r) {
+        r = { n: 1, finalized: false, reportedMs: 0, seenTime: 0, seen: null };
+        this.log.modes[mode] = r;
+      }
+      return r;
+    }
+    static modeOf(mode, saved) {
+      const m = saved && saved.mode || mode;
+      return MODES.includes(m) ? m : "story";
+    }
+    static timeOf(saved) {
+      const t = saved?.time;
+      return Number.isFinite(t) ? Math.max(0, t) : 0;
+    }
+    static finished(mode, saved) {
+      return Boolean(saved) && (mode === "arena" ? Boolean(saved.ended) : Boolean(saved.won));
+    }
+    static ms(seconds) {
+      return Math.max(0, Math.min(Math.round(seconds * 1e3), 864e5));
+    }
+    /**
+     * A view loaded a run of `mode`: `saved` is the saved run that was continued, or null for a new run.
+     * `startup` is true when Obsidian restored the view at startup; then only the main menu is shown and the loaded
+     * run is not marked as continued. Loading or continuing a run never creates a session.
+     */
+    viewRun(mode, saved, startup) {
+      const m = _HellvaultObsigama.modeOf(mode, saved);
+      try {
+        if (startup) return;
+        const r = this.rec(m);
+        if (!saved) {
+          if (r.seenTime > 0 || r.finalized) r.n += 1;
+          r.finalized = false;
+          r.reportedMs = 0;
+          r.seenTime = 0;
+          r.seen = null;
+        } else {
+          const t = _HellvaultObsigama.timeOf(saved);
+          const known = r.seenTime > 0 || r.finalized;
+          const same = saved === r.seen || !known || t + 1e-3 >= r.seenTime;
+          if (!same) {
+            r.n += 1;
+            r.reportedMs = 0;
+            r.finalized = _HellvaultObsigama.finished(m, saved);
+          } else if (_HellvaultObsigama.finished(m, saved)) {
+            r.finalized = true;
+          }
+          r.seen = saved;
+          r.seenTime = t;
+        }
+        this.current = m;
+        this.saveRunLog();
+      } catch (e) {
+        console.warn("[HELLVAULT] OBSIGAMA run view", e);
+      }
+    }
+    /** Remember the active time of the run in the open view (called on pause, close and unload). */
+    observe(saved, m = this.current) {
+      if (!m || !saved) return;
+      const r = this.rec(m);
+      const t = _HellvaultObsigama.timeOf(saved);
+      if (r.seen !== saved || t !== r.seenTime) {
+        r.seen = saved;
+        if (!r.finalized || t > r.seenTime) r.seenTime = t;
+        this.saveRunLog();
+      }
+    }
+    static currentSaved(d, m) {
+      if (!d || !m) return null;
+      return d.runs && d.runs[m] || (d.run && _HellvaultObsigama.modeOf(d.run.mode, d.run) === m ? d.run : null) || null;
+    }
+    observeCurrent() {
+    }
+    /** The saved unfinished run of `mode` was discarded by "Start over": it is an abandoned run. */
+    discardRun(d, mode, saved) {
+      const m = _HellvaultObsigama.modeOf(mode, saved);
+      try {
+        const r = this.rec(m);
+        if (_HellvaultObsigama.finished(m, saved)) {
+          r.finalized = true;
+          this.saveRunLog();
+          return;
+        }
+        if (r.finalized) return;
+        const total = Math.max(_HellvaultObsigama.timeOf(saved), r.seen === saved ? r.seenTime : 0);
+        const pending = Math.max(0, _HellvaultObsigama.ms(total) - r.reportedMs);
+        r.finalized = true;
+        r.reportedMs = _HellvaultObsigama.ms(total);
+        r.seenTime = total;
+        r.seen = null;
+        if (total > 0) void this.client.endRun({ durationMs: pending, stats: {}, scores: {} });
+        if (d) for (const [id, v] of Object.entries(this.collect(d))) this.client.reportStat(id, v);
+        this.saveRunLog();
+      } catch (e) {
+        console.warn("[HELLVAULT] OBSIGAMA discarded run", e);
+      }
     }
     /** In ShardsSettingTab.display(); returns a dispose function for hide(). */
     addSettings(containerEl, lang = "ru") {
@@ -3677,6 +3834,8 @@ var Game = class {
     this.applySettings(this.data.settings);
     if (this.data.run) this.loadRun(this.data.run);
     else this.newRun();
+    // OBSIGAMA: a view opened at startup only shows the main menu; nothing is played or resumed yet.
+    this.noteRunView(this.data.run ? (this.data.run.mode || this.mode) : this.mode, this.data.run, true);
     this.bindInput();
     this.resize();
     if (typeof ResizeObserver !== "undefined") {
@@ -3784,13 +3943,24 @@ var Game = class {
     this.data.lastMode = mode;
     this.world = generateModeWorld(mode);
     const saved = fresh ? null : this.data.runs[mode];
+    // OBSIGAMA: starting a mode over discards its saved unfinished run (an "abandoned" run).
+    if (fresh && this.data.runs[mode]) this.noteRunDiscarded(mode, this.data.runs[mode]);
     this.loadRun(saved || this.freshRun());
     this.data.run = this.snapshot();
     this.data.runs[mode] = this.data.run;
+    this.noteRunView(mode, saved, false);
     this.state = "menu";
     this.persist();
     if (this.run.awaitingUpgrade) this.openMenu("upgrade");
     else this.resume();
+  }
+  noteRunDiscarded(mode, saved) {
+    try { this.opts.onRunDiscarded?.(mode, saved); }
+    catch (e) { console.warn("[HELLVAULT] OBSIGAMA discarded run", e); }
+  }
+  noteRunView(mode, saved, startup) {
+    try { this.opts.onRunView?.(mode, saved, startup); }
+    catch (e) { console.warn("[HELLVAULT] OBSIGAMA run view", e); }
   }
   // Поле кратчайших путей позволяет врагам обходить стены, а не упираться в них.
   navigation() {
@@ -6036,6 +6206,8 @@ var ShardsView = class extends import_obsidian.ItemView {
       onActiveTime: (seconds) => this.plugin.obsigama?.recordActiveTime(seconds),
       onRunPause: () => this.plugin.obsigama?.flushActiveTime(),
       onRunEnd: (kind, run) => this.plugin.obsigama?.endRun(this.plugin.data, kind, run),
+      onRunDiscarded: (mode, saved) => this.plugin.obsigama?.discardRun(this.plugin.data, mode, saved),
+      onRunView: (mode, saved, startup) => this.plugin.obsigama?.viewRun(mode, saved, startup),
       onExportLore: () => this.plugin.exportLore()
     });
   }
@@ -6323,7 +6495,7 @@ var ShardsSettingTab = class extends import_obsidian.PluginSettingTab {
       this.plugin.app.workspace.detachLeavesOfType(VIEW_TYPE_SHARDS);
       const keep = this.plugin.data.settings;
       this.plugin.data = mergeData({ settings: keep });
-      try { this.plugin.obsigama?.rebase(this.plugin.data); }
+      try { this.plugin.obsigama?.resetRuns(); this.plugin.obsigama?.rebase(this.plugin.data); }
       catch (e) { console.warn("[HELLVAULT] OBSIGAMA reset", e); }
       await this.plugin.flushSave();
       new import_obsidian.Notice(tr("Прогресс HELLVAULT сброшен"));

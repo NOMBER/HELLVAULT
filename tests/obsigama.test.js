@@ -91,7 +91,7 @@ test("legacy totals stay local by default, backfill once after consent, and sync
     assert.equal(run.find((event) => event.type === "stat" && event.payload.id === "kills").payload.value, 3);
     assert.equal(run.find((event) => event.type === "score" && event.payload.lb === "fastest_win_s").payload.value, 300);
     assert.equal(run.some((event) => event.type === "achievement"), false);
-    assert.ok([...files.keys()].every((name) => name.endsWith("/obsigama-sync.json") || name.endsWith("/obsigama-sync.json.bak")), "the SDK must not write data.json");
+    assert.ok([...files.keys()].every((name) => name.endsWith("/obsigama-sync.json") || name.endsWith("/obsigama-sync.json.bak") || name.includes("/obsigama-runs.json")), "the SDK must not write data.json");
   } finally { bridge.client.destroy(); }
 });
 

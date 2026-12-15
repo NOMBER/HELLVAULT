@@ -1804,6 +1804,8 @@ var Game = class {
     this.applySettings(this.data.settings);
     if (this.data.run) this.loadRun(this.data.run);
     else this.newRun();
+    // OBSIGAMA: a view opened at startup only shows the main menu; nothing is played or resumed yet.
+    this.noteRunView(this.data.run ? (this.data.run.mode || this.mode) : this.mode, this.data.run, true);
     this.bindInput();
     this.resize();
     if (typeof ResizeObserver !== "undefined") {
@@ -1911,13 +1913,24 @@ var Game = class {
     this.data.lastMode = mode;
     this.world = generateModeWorld(mode);
     const saved = fresh ? null : this.data.runs[mode];
+    // OBSIGAMA: starting a mode over discards its saved unfinished run (an "abandoned" run).
+    if (fresh && this.data.runs[mode]) this.noteRunDiscarded(mode, this.data.runs[mode]);
     this.loadRun(saved || this.freshRun());
     this.data.run = this.snapshot();
     this.data.runs[mode] = this.data.run;
+    this.noteRunView(mode, saved, false);
     this.state = "menu";
     this.persist();
     if (this.run.awaitingUpgrade) this.openMenu("upgrade");
     else this.resume();
+  }
+  noteRunDiscarded(mode, saved) {
+    try { this.opts.onRunDiscarded?.(mode, saved); }
+    catch (e) { console.warn("[HELLVAULT] OBSIGAMA discarded run", e); }
+  }
+  noteRunView(mode, saved, startup) {
+    try { this.opts.onRunView?.(mode, saved, startup); }
+    catch (e) { console.warn("[HELLVAULT] OBSIGAMA run view", e); }
   }
   // Поле кратчайших путей позволяет врагам обходить стены, а не упираться в них.
   navigation() {
@@ -4163,6 +4176,8 @@ var ShardsView = class extends import_obsidian.ItemView {
       onActiveTime: (seconds) => this.plugin.obsigama?.recordActiveTime(seconds),
       onRunPause: () => this.plugin.obsigama?.flushActiveTime(),
       onRunEnd: (kind, run) => this.plugin.obsigama?.endRun(this.plugin.data, kind, run),
+      onRunDiscarded: (mode, saved) => this.plugin.obsigama?.discardRun(this.plugin.data, mode, saved),
+      onRunView: (mode, saved, startup) => this.plugin.obsigama?.viewRun(mode, saved, startup),
       onExportLore: () => this.plugin.exportLore()
     });
   }
@@ -4450,7 +4465,7 @@ var ShardsSettingTab = class extends import_obsidian.PluginSettingTab {
       this.plugin.app.workspace.detachLeavesOfType(VIEW_TYPE_SHARDS);
       const keep = this.plugin.data.settings;
       this.plugin.data = mergeData({ settings: keep });
-      try { this.plugin.obsigama?.rebase(this.plugin.data); }
+      try { this.plugin.obsigama?.resetRuns(); this.plugin.obsigama?.rebase(this.plugin.data); }
       catch (e) { console.warn("[HELLVAULT] OBSIGAMA reset", e); }
       await this.plugin.flushSave();
       new import_obsidian.Notice(tr("Прогресс HELLVAULT сброшен"));
