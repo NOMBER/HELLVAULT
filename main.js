@@ -38,6 +38,8 @@ var HELLVAULT_OBSIGAMA = (() => {
   var PLATFORM_READY_EVENT = "obsigama:ready";
   var PLATFORM_UNLOAD_EVENT = "obsigama:unload";
   var PROTOCOL_VERSION = 1;
+  var SDK_VERSION = "0.2.1";
+  var FEATURE_BATCHED_EVENTS = "batched-events";
 
   // src/obsigama/sdk/manifest.ts
   var ID = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
@@ -113,7 +115,8 @@ var HELLVAULT_OBSIGAMA = (() => {
       attempts: 0,
       lastSyncAt: null,
       lastError: null,
-      server: {}
+      server: {},
+      ops: {}
     };
   }
   var isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
@@ -137,12 +140,17 @@ var HELLVAULT_OBSIGAMA = (() => {
     if (isObj(raw.best)) {
       for (const [k, v] of Object.entries(raw.best)) if (isObj(v) && finite(v.value)) s.best[k] = { value: v.value, at: finite(v.at) ? v.at : 0 };
     }
-    if (Array.isArray(raw.queue)) s.queue = raw.queue.filter((e) => isObj(e) && typeof e.idem === "string" && typeof e.type === "string");
+    if (Array.isArray(raw.queue)) s.queue = raw.queue.filter((e) => isObj(e) && typeof e.idem === "string" && typeof e.type === "string" && isObj(e.payload));
     s.attempts = finite(raw.attempts) ? raw.attempts : 0;
     s.lastSyncAt = finite(raw.lastSyncAt) ? raw.lastSyncAt : null;
     s.lastError = typeof raw.lastError === "string" ? raw.lastError : null;
     if (isObj(raw.server)) {
       for (const [k, v] of Object.entries(raw.server)) if (finite(v) || typeof v === "string") s.server[k] = v;
+    }
+    if (isObj(raw.ops)) {
+      for (const [k, v] of Object.entries(raw.ops)) if (isObj(v) && typeof v.h === "string" && finite(v.at)) s.ops[k] = { h: v.h, at: v.at };
+    } else if (Array.isArray(raw.ops)) {
+      for (const k of raw.ops) if (typeof k === "string") s.ops[k] = { h: "", at: 0 };
     }
     return s;
   }
@@ -215,59 +223,274 @@ var HELLVAULT_OBSIGAMA = (() => {
     }
     return fresh;
   }
-  function snapshotPayload(s) {
+  function snapshotPayload(s, m, pending = {}) {
     const best = {};
     for (const [k, v] of Object.entries(s.best)) best[k] = v.value;
-    return { stats: { ...s.stats }, achievements: { ...s.achievements }, best };
+    const stats = {};
+    const statAt = {};
+    for (const [k, v] of Object.entries(s.stats)) {
+      const def = m ? findStat(m, k) : void 0;
+      if (def && (def.agg === "sum" || def.agg === "count") && finite(v)) stats[k] = Math.max(0, v - (pending[k] ?? 0));
+      else stats[k] = v;
+      if (s.statAt[k] != null) statAt[k] = s.statAt[k];
+    }
+    return Object.keys(statAt).length ? { stats, achievements: { ...s.achievements }, best, statAt } : { stats, achievements: { ...s.achievements }, best };
   }
 
   // src/obsigama/sdk/queue.ts
   var MAX_QUEUE = 2e3;
   var MAX_BATCH = 200;
+  var ROLLUP_AT = 500;
+  var MAX_RUNS_PER_EVENT = 1e5;
   var counter = 0;
   function newIdem(now = Date.now(), rand = Math.random) {
     counter = (counter + 1) % 1296;
     const r = Math.floor(rand() * 36 ** 8).toString(36).padStart(8, "0");
     return now.toString(36).padStart(9, "0") + counter.toString(36).padStart(2, "0") + r;
   }
-  function enqueue(q, events, max = MAX_QUEUE) {
-    q.push(...events);
-    if (q.length <= max) return false;
-    q.splice(0, q.length - max);
-    return true;
+  var SERVER_DEFAULT_MAX_DELTA = 1e6;
+  function opsOf(a, b) {
+    if (!a.ops?.length && !b.ops?.length) return {};
+    return { ops: [.../* @__PURE__ */ new Set([...a.ops ?? [], ...b.ops ?? []])] };
   }
-  function replaceWithSnapshot(q, snap) {
-    return [snap, ...q.filter((e) => e.sent && e.type !== "snapshot")];
-  }
-  function compact(q, isSumStat) {
+  var runs = (e) => e.type === "stat" ? Math.max(1, Math.floor(e.payload.n ?? 1)) : 1;
+  function compact(q, mergeCap2) {
     const out = [];
     const open = /* @__PURE__ */ new Map();
     for (const e of q) {
-      if (!e.sent && e.type === "stat" && typeof e.payload.value === "number" && isSumStat(e.payload.id)) {
-        const i = open.get(e.payload.id);
-        if (i != null) {
-          const prev = out[i];
-          out[i] = { ...prev, at: e.at, payload: { id: prev.payload.id, value: prev.payload.value + e.payload.value } };
-          continue;
+      if (!e.sent && e.type === "stat" && typeof e.payload.value === "number") {
+        const c = mergeCap2(e.payload.id);
+        const cap = c === true ? Infinity : c === false ? 0 : c;
+        if (cap > 0) {
+          const key = `${e.acct ?? ""}|${e.payload.id}`;
+          const i = open.get(key);
+          if (i != null) {
+            const prev = out[i];
+            const sum = prev.payload.value + e.payload.value;
+            if (sum <= cap) {
+              out[i] = { ...prev, ...opsOf(prev, e), at: e.at, payload: { id: prev.payload.id, value: sum, n: runs(prev) + runs(e) } };
+              continue;
+            }
+          }
+          if (e.payload.value < cap) open.set(key, out.length);
+          else open.delete(key);
         }
-        open.set(e.payload.id, out.length);
       }
       out.push(e);
     }
     return out;
   }
-  function takeBatch(q, max = MAX_BATCH) {
-    const batch = q.slice(0, max);
-    for (const e of batch) e.sent = true;
-    return batch;
+  function utcDay(at) {
+    const d = new Date(Number.isFinite(at) ? at : 0);
+    return Number.isNaN(d.getTime()) ? "1970-01-01" : d.toISOString().slice(0, 10);
+  }
+  function relieve(q, rules, now, max = MAX_QUEUE) {
+    const pass = (byDay) => {
+      const out2 = [];
+      const slot = /* @__PURE__ */ new Map();
+      const put = (key, e, merge) => {
+        const i = slot.get(key);
+        if (i == null) {
+          slot.set(key, out2.length);
+          out2.push(e);
+          return;
+        }
+        const prev = out2[i];
+        const m = merge(prev, e);
+        out2[i] = prev.ops?.length || e.ops?.length ? { ...m, ...opsOf(prev, e) } : m;
+      };
+      for (const e of q) {
+        if (e.sent) {
+          out2.push(e);
+          continue;
+        }
+        const acct = e.acct ?? "";
+        if (e.type === "session" || e.type === "sessions") {
+          const count = e.type === "session" ? 1 : e.payload.count;
+          const dur = e.type === "session" ? e.payload.durationMs : e.payload.durationMs;
+          const longest = e.type === "session" ? e.payload.durationMs : e.payload.longestMs;
+          const day = e.type === "session" ? utcDay(e.at) : e.payload.day;
+          const roll = { idem: e.idem, at: e.at, type: "sessions", acct: e.acct ?? null, ...e.ops ? { ops: e.ops } : {}, payload: { count, durationMs: dur, longestMs: longest, day } };
+          put(`s|${acct}|${byDay ? day : ""}`, roll, (prev, cur) => {
+            const a = prev, b = cur;
+            return {
+              ...a,
+              ...opsOf(a, b),
+              idem: newIdem(now),
+              at: Math.max(a.at, b.at),
+              payload: {
+                count: a.payload.count + b.payload.count,
+                durationMs: a.payload.durationMs + b.payload.durationMs,
+                longestMs: Math.max(a.payload.longestMs, b.payload.longestMs),
+                day: a.payload.day <= b.payload.day ? a.payload.day : b.payload.day
+              }
+            };
+          });
+          continue;
+        }
+        if (e.type === "stat") {
+          const id = e.payload.id;
+          const agg = rules.agg?.(id);
+          const cap = rules.mergeCap(id);
+          if (cap !== false && typeof e.payload.value === "number") {
+            put(`d|${acct}|${id}`, e, (prev, cur) => {
+              const a = prev, b = cur;
+              const n = Math.min(runs(a) + runs(b), MAX_RUNS_PER_EVENT);
+              const value = Math.min(a.payload.value + b.payload.value, n * cap);
+              return { ...a, ...opsOf(a, b), idem: newIdem(now), at: Math.max(a.at, b.at), payload: { id, value, n } };
+            });
+            continue;
+          }
+          if (agg === "max" || agg === "min" || agg === "latest") {
+            put(`v|${acct}|${id}`, e, (prev, cur) => {
+              const a = prev, b = cur;
+              if (agg === "latest") return b.at >= a.at ? b : a;
+              const av = a.payload.value, bv = b.payload.value;
+              return (agg === "max" ? bv > av : bv < av) ? b : a;
+            });
+            continue;
+          }
+        }
+        if (e.type === "score") {
+          const sort = rules.boardSort?.(e.payload.lb) ?? "desc";
+          put(`b|${acct}|${e.payload.lb}`, e, (prev, cur) => {
+            const a = prev, b = cur;
+            return (sort === "desc" ? b.payload.value > a.payload.value : b.payload.value < a.payload.value) ? b : a;
+          });
+          continue;
+        }
+        if (e.type === "achievement") {
+          put(`a|${acct}|${e.payload.id}`, e, (prev, cur) => cur.at < prev.at ? cur : prev);
+          continue;
+        }
+        if (e.type === "snapshot") {
+          put(`snap|${acct}`, e, (_prev, cur) => cur);
+          continue;
+        }
+        out2.push(e);
+      }
+      return out2.filter((e) => e != null).map(
+        (e) => !e.sent && e.type === "sessions" && e.payload.count === 1 ? { idem: e.idem, at: e.at, type: "session", acct: e.acct ?? null, ...e.ops ? { ops: e.ops } : {}, payload: { durationMs: e.payload.durationMs } } : e
+      );
+    };
+    let out = pass(true);
+    if (out.length > max) out = pass(false);
+    let lost = false;
+    if (out.length > max) {
+      const drop = out.length - max;
+      let n = 0;
+      out = out.filter((e) => {
+        if (n < drop && !e.sent && (e.type === "score" || e.type === "achievement")) {
+          n++;
+          return false;
+        }
+        return true;
+      });
+      lost = n > 0;
+    }
+    return { queue: out, lost };
+  }
+  function pendingDeltas(q, acct, cap = () => false) {
+    const out = {};
+    for (const e of q) {
+      if (e.type !== "stat" || typeof e.payload.value !== "number") continue;
+      if ((e.acct ?? null) !== null && e.acct !== acct) continue;
+      let v = e.payload.value;
+      if (e.mode === "split" && e.total) {
+        const c = cap(e.payload.id);
+        v = typeof c === "number" ? Math.max(0, v - c * (e.part ?? 0)) : v * Math.max(0, e.total - (e.part ?? 0)) / e.total;
+      }
+      out[e.payload.id] = (out[e.payload.id] ?? 0) + v;
+    }
+    return out;
+  }
+  function insertSnapshot(q, snap) {
+    const acct = snap.acct ?? null;
+    const sent = q.filter((e) => e.sent);
+    const rest = q.filter((e) => !e.sent && !(e.type === "snapshot" && (e.acct ?? null) === acct));
+    return [...sent, snap, ...rest];
+  }
+  function splitCount(e, cap) {
+    if (e.type === "sessions") return Math.max(1, e.payload.count);
+    if (e.type === "stat" && typeof e.payload.value === "number" && cap !== false && Number.isFinite(cap) && cap > 0) {
+      return Math.max(1, Math.ceil(e.payload.value / cap));
+    }
+    return 1;
+  }
+  function needsSplit(e, cap) {
+    if (e.type === "sessions") return true;
+    return e.type === "stat" && splitCount(e, cap) > 1;
+  }
+  function child(e, i, total, cap) {
+    const idem = `${e.idem}.${i}`;
+    if (e.type === "sessions") {
+      const base = Math.floor(e.payload.durationMs / total), extra = e.payload.durationMs % total;
+      return { idem, at: e.at, type: "session", payload: { durationMs: base + (i < extra ? 1 : 0) } };
+    }
+    const s = e;
+    const c = cap, v = s.payload.value;
+    const value = i < total - 1 ? c : v - c * (total - 1);
+    return { idem, at: e.at, type: "stat", payload: { id: s.payload.id, value } };
+  }
+  function toWire(e) {
+    const { sent: _s, acct: _a, mode: _m, part: _p, total: _t, ops: _o, ...w } = e;
+    return w;
+  }
+  function takeBatch(q, max = MAX_BATCH, opts = {}) {
+    const out = [];
+    const cap = (e) => e.type === "stat" && opts.cap ? opts.cap(e.payload.id) : false;
+    for (const e of q) {
+      if (out.length >= max) break;
+      if (opts.acct !== void 0 && (e.acct ?? null) !== opts.acct) continue;
+      const c = cap(e);
+      if (e.mode !== "split" && (e.mode === "whole" || !needsSplit(e, c) || opts.batched)) {
+        const multi = needsSplit(e, c);
+        e.mode = multi ? "whole" : e.mode;
+        e.sent = true;
+        const w = toWire(e);
+        const p = w.type === "stat" ? w.payload : null;
+        if (!multi && e.mode !== "whole" && p && p.n !== void 0) {
+          const { n: _n, ...payload } = p;
+          out.push({ ...w, payload });
+        } else out.push(w);
+        continue;
+      }
+      if (e.mode !== "split") {
+        e.mode = "split";
+        e.total = splitCount(e, c);
+        e.part = 0;
+      }
+      e.sent = true;
+      for (let i = e.part ?? 0; i < (e.total ?? 1) && out.length < max; i++) out.push(child(e, i, e.total ?? 1, c));
+    }
+    return out;
   }
   var FINAL = /* @__PURE__ */ new Set(["accepted", "duplicate", "rejected", "flagged", "deferred"]);
   function applyResults(q, results) {
-    const done = new Map(results.filter((r) => FINAL.has(r.status)).map((r) => [r.idem, r]));
-    return {
-      queue: q.filter((e) => !done.has(e.idem)),
-      rejected: results.filter((r) => r.status === "rejected")
-    };
+    const st = new Map(results.map((r) => [r.idem, r.status]));
+    let done = 0;
+    const out = [];
+    for (const e of q) {
+      if (e.mode === "split") {
+        let part = e.part ?? 0;
+        while (part < (e.total ?? 1) && FINAL.has(st.get(`${e.idem}.${part}`) ?? "")) {
+          part++;
+          done++;
+        }
+        e.part = part;
+        if (part >= (e.total ?? 1)) continue;
+        out.push(e);
+        continue;
+      }
+      const s = st.get(e.idem);
+      if (s && FINAL.has(s)) {
+        done++;
+        continue;
+      }
+      if (s === "retry" && e.mode === "whole") e.mode = void 0;
+      out.push(e);
+    }
+    return { queue: out, rejected: results.filter((r) => r.status === "rejected"), done };
   }
   function backoffMs(attempt, rand = Math.random) {
     const base = Math.min(3e4 * 2 ** Math.max(0, attempt - 1), 30 * 6e4);
@@ -278,19 +501,36 @@ var HELLVAULT_OBSIGAMA = (() => {
   function pluginFileStorage(plugin, fileName = "obsigama-sync.json") {
     const app = plugin.app;
     const adapter = app.vault?.adapter;
-    const dir = plugin.manifest.dir ?? `${app.vault?.configDir ?? ".obsidian"}/plugins/${plugin.manifest.id}`;
-    const path = `${dir}/${fileName}`;
-    if (!adapter) return memoryStorage();
+    const configDir = app.vault?.configDir;
+    const dir = plugin.manifest.dir ?? (configDir ? `${configDir}/plugins/${plugin.manifest.id}` : null);
+    if (!adapter || !dir) return memoryStorage();
+    return twoFileStorage(adapter, `${dir}/${fileName}`);
+  }
+  function twoFileStorage(adapter, path) {
+    const bak = `${path}.bak`;
+    let seq = 0;
+    const readJson = async (p) => {
+      try {
+        if (!await adapter.exists(p)) return null;
+        const v = JSON.parse(await adapter.read(p));
+        return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+      } catch {
+        return null;
+      }
+    };
+    const seqOf = (v) => v && typeof v._seq === "number" && Number.isFinite(v._seq) ? v._seq : 0;
     return {
       async load() {
-        try {
-          return await adapter.exists(path) ? JSON.parse(await adapter.read(path)) : null;
-        } catch {
-          return null;
-        }
+        const [main, backup] = [await readJson(path), await readJson(bak)];
+        const pick = main && backup ? seqOf(backup) > seqOf(main) ? backup : main : main ?? backup;
+        seq = Math.max(seqOf(main), seqOf(backup));
+        return pick;
       },
       async save(data) {
-        await adapter.write(path, JSON.stringify(data));
+        seq++;
+        const text = JSON.stringify(data && typeof data === "object" && !Array.isArray(data) ? { ...data, _seq: seq } : data);
+        await adapter.write(bak, text);
+        await adapter.write(path, text);
       }
     };
   }
@@ -308,6 +548,22 @@ var HELLVAULT_OBSIGAMA = (() => {
   }
 
   // src/obsigama/sdk/client.ts
+  var MAX_DONE_OPS = 1e3;
+  var DONE_OP_KEEP_MS = 30 * 24 * 36e5;
+  var OP_ID = /^[A-Za-z0-9:_.-]{1,48}$/;
+  function fingerprint(v) {
+    const str = JSON.stringify(v);
+    let h1 = 3735928559, h2 = 1103547991;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
+    h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+  }
+  var byKey = (o) => Object.entries(o ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   var DEFAULT_PLATFORM_NAME = "OBSIGAMA";
   var SClient = class _SClient {
     constructor(opts) {
@@ -318,10 +574,18 @@ var HELLVAULT_OBSIGAMA = (() => {
       __publicField(this, "now");
       __publicField(this, "listeners", {});
       __publicField(this, "flushing", false);
+      __publicField(this, "running", null);
+      __publicField(this, "wantInteractive", false);
       __publicField(this, "again", false);
       __publicField(this, "retryTimer", null);
       __publicField(this, "saveTimer", null);
       __publicField(this, "saving", Promise.resolve());
+      /** operations applied in memory whose write is not confirmed yet */
+      __publicField(this, "unsaved", /* @__PURE__ */ new Set());
+      /** …of those, the ones whose last write failed */
+      __publicField(this, "saveFailed", /* @__PURE__ */ new Set());
+      /** endRun() calls with an opId still running (concurrent calls with the same id wait for the first) */
+      __publicField(this, "inflight", /* @__PURE__ */ new Map());
       __publicField(this, "unsubPlatform", null);
       __publicField(this, "boundApi", null);
       __publicField(this, "destroyed", false);
@@ -392,31 +656,115 @@ var HELLVAULT_OBSIGAMA = (() => {
      * and go out with the next run or when OBSIGAMA comes back. Never throws.
      */
     async endRun(r) {
+      const res = (status, o = {}) => ({ status, queued: false, duplicate: false, saved: false, conflict: false, ...o });
       try {
-        const at = this.now();
-        const ev = [];
+        const op = r.opId != null && typeof r.opId === "string" && OP_ID.test(r.opId) ? r.opId : null;
+        if (r.opId != null && !op) this.log(`[OBSIGAMA SDK] invalid opId "${String(r.opId).slice(0, 60)}" (ignored)`);
+        const at = r.at != null && Number.isFinite(r.at) && r.at > 0 ? Math.round(r.at) : this.now();
+        const acct = r.acct === void 0 ? void 0 : typeof r.acct === "string" && r.acct.length <= 200 ? r.acct : null;
         const dur = r.durationMs != null && Number.isFinite(r.durationMs) ? Math.max(0, Math.round(r.durationMs)) : 0;
-        ev.push({ idem: newIdem(at), at, type: "session", payload: { durationMs: dur } });
-        for (const [id, v] of Object.entries(r.stats ?? {})) {
-          if (applyStat(this.state, this.manifest, id, v, at)) ev.push({ idem: newIdem(at), at, type: "stat", payload: { id, value: v } });
-          else this.log(`[OBSIGAMA SDK] unknown or invalid stat "${id}"`);
-        }
-        for (const [lb, v] of Object.entries(r.scores ?? {})) {
-          if (applyScore(this.state, this.manifest, lb, v, at) !== "invalid") ev.push({ idem: newIdem(at), at, type: "score", payload: { lb, value: v } });
-          else this.log(`[OBSIGAMA SDK] invalid score for "${lb}"`);
-        }
-        for (const id of r.achievements ?? []) {
-          if (applyAchievement(this.state, this.manifest, id, at)) {
-            ev.push({ idem: newIdem(at), at, type: "achievement", payload: { id, unlockedAt: at } });
-            this.emit("achievement", { id, source: "local" });
+        const stats = byKey(r.stats), scores = byKey(r.scores);
+        const achs = [...new Set(r.achievements ?? [])].sort();
+        const h = op ? fingerprint({ d: dur, s: stats, c: scores, a: achs, t: r.at === void 0 ? null : at, o: acct === void 0 ? "~" : acct }) : "";
+        if (op) {
+          const known = this.state.ops[op];
+          if (known) {
+            if (known.h && known.h !== h) {
+              this.log(`[OBSIGAMA SDK] opId "${op}" was already used for a different result: refused, nothing changed`);
+              return res("conflict", { conflict: true });
+            }
+            const running = this.inflight.get(op);
+            if (running) {
+              const first = await running;
+              return { ...first, queued: false, duplicate: true };
+            }
+            if (!this.unsaved.has(op)) return res("saved", { duplicate: true, saved: true });
+            const saved = await this.persist();
+            return res(saved ? "saved" : "save-failed", { duplicate: true, saved });
           }
         }
-        this.queue(ev);
-        this.afterLocalChange(at, false);
-        await this.persist();
-        if (this.state.connect) await this.flush();
+        const run = (async () => {
+          const ev = [];
+          let n = 0;
+          const key = () => op ? `${op}#${n++}` : newIdem(at);
+          ev.push({ idem: key(), at, type: "session", payload: { durationMs: dur } });
+          for (const [id, v] of stats) {
+            if (applyStat(this.state, this.manifest, id, v, at)) ev.push({ idem: key(), at, type: "stat", payload: { id, value: v } });
+            else this.log(`[OBSIGAMA SDK] unknown or invalid stat "${id}"`);
+          }
+          for (const [lb, v] of scores) {
+            if (applyScore(this.state, this.manifest, lb, v, at) !== "invalid") ev.push({ idem: key(), at, type: "score", payload: { lb, value: v } });
+            else this.log(`[OBSIGAMA SDK] invalid score for "${lb}"`);
+          }
+          for (const id of achs) {
+            if (applyAchievement(this.state, this.manifest, id, at)) {
+              ev.push({ idem: key(), at, type: "achievement", payload: { id, unlockedAt: at } });
+              this.emit("achievement", { id, source: "local" });
+            }
+          }
+          if (op) for (const e of ev) e.ops = [op];
+          this.queue(ev, acct);
+          if (op) {
+            this.state.ops[op] = { h, at: this.now() };
+            this.unsaved.add(op);
+            this.pruneOps();
+          }
+          this.afterLocalChange(at, false);
+          const saved = await this.persist();
+          if (this.state.connect) await this.flush();
+          return res(saved ? "saved" : "save-failed", { queued: true, saved });
+        })();
+        if (!op) return await run;
+        this.inflight.set(op, run);
+        try {
+          return await run;
+        } finally {
+          this.inflight.delete(op);
+        }
       } catch (e) {
         this.log("[OBSIGAMA SDK] endRun failed", e);
+        return res("error");
+      }
+    }
+    /**
+     * The account a result made now would belong to (SDK 0.2.1): the linked account while it is (or may be) the one
+     * signed in, otherwise null (unassigned). Store it with an operation you may repeat and pass it as RunResult.acct.
+     */
+    accountForNewEvents() {
+      const api = this.platform();
+      return accountForNewEvents(this.state.connect, this.state.linkedUserId, api ? safe(() => api.getStatus()) ?? null : null);
+    }
+    /** Where the operation `opId` stands on this device (SDK 0.2.1); null = unknown here (never applied, or pruned). */
+    getOp(opId) {
+      const rec = this.state.ops[opId];
+      if (!rec) return null;
+      if (this.unsaved.has(opId)) return { state: this.saveFailed.has(opId) ? "save-failed" : "prepared", durable: false, at: rec.at };
+      return { state: this.queuedOps().has(opId) ? "queued" : "acknowledged", durable: true, at: rec.at };
+    }
+    /** True if endRun() with this operation id was applied on this device (in memory; see getOp() for durability). */
+    hasOp(opId) {
+      return this.state.ops[opId] != null;
+    }
+    queuedOps() {
+      const out = /* @__PURE__ */ new Set();
+      for (const e of this.state.queue) for (const o of e.ops ?? []) out.add(o);
+      return out;
+    }
+    /**
+     * Retention: an operation id is kept while any of its events is queued, while its write is unconfirmed or running,
+     * and otherwise for at least DONE_OP_KEEP_MS and as one of the newest MAX_DONE_OPS. Only completed operations older
+     * than both limits are removed (oldest first).
+     */
+    pruneOps() {
+      const ids = Object.keys(this.state.ops);
+      if (ids.length <= MAX_DONE_OPS) return;
+      const busy = this.queuedOps();
+      const old = this.now() - DONE_OP_KEEP_MS;
+      const removable = ids.filter((id) => !busy.has(id) && !this.unsaved.has(id) && !this.inflight.has(id) && this.state.ops[id].at < old).sort((a, b) => this.state.ops[a].at - this.state.ops[b].at);
+      let extra = ids.length - MAX_DONE_OPS;
+      for (const id of removable) {
+        if (extra-- <= 0) break;
+        delete this.state.ops[id];
       }
     }
     /**
@@ -456,6 +804,31 @@ var HELLVAULT_OBSIGAMA = (() => {
       this.notifyStatus(true);
       if (on) await this.flush({ interactive: true });
     }
+    /**
+     * The player's explicit choice: add the unassigned results (see SyncStatus.unassigned) to the account signed in
+     * in OBSIGAMA now. If the game is not allowed for that account yet, OBSIGAMA's consent dialog asks first (and
+     * names the account and the number of results). Returns how many results were assigned.
+     */
+    async assignUnassigned() {
+      if (!this.state.connect || this.destroyed) return 0;
+      const api = this.platform();
+      const ps = api ? safe(() => api.getStatus()) : void 0;
+      if (!api || !ps || !ps.enabled || !ps.configured || !ps.signedIn || !ps.userId) return 0;
+      const before = this.state.queue.filter((e) => e.acct == null).length;
+      if (!before) return 0;
+      this.state.linkDenied = false;
+      if (sameAccount(this.state.linkedUserId, ps) && safeBool(() => api.isLinked(this.manifest.gameId))) {
+        const key = accountKeyOf(ps);
+        this.adoptAccountKey(ps);
+        for (const e of this.state.queue) if (e.acct == null) e.acct = key;
+        await this.persist();
+        this.notifyStatus();
+        await this.flush();
+      } else {
+        await this.flush({ interactive: true });
+      }
+      return before - this.state.queue.filter((e) => e.acct == null).length;
+    }
     /** Manual "Sync now" (may show OBSIGAMA's consent dialog). */
     syncNow() {
       this.state.linkDenied = false;
@@ -475,7 +848,10 @@ var HELLVAULT_OBSIGAMA = (() => {
       }
     }
     getStatus() {
-      const base = { pending: this.state.queue.length, lastSyncAt: this.state.lastSyncAt, lastError: this.state.lastError, platformName: this.platformName, username: null };
+      const firstLink = this.state.linkedUserId == null;
+      const noAcct = this.state.queue.filter((e) => e.acct == null).length;
+      const unassigned = firstLink ? 0 : noAcct;
+      const base = { pending: this.state.queue.length - unassigned, unassigned, lastSyncAt: this.state.lastSyncAt, lastError: this.state.lastError, platformName: this.platformName, username: null };
       if (!this.state.connect) return { ...base, state: "off" };
       const api = this.platform();
       if (!api) return { ...base, state: "no-platform" };
@@ -490,10 +866,12 @@ var HELLVAULT_OBSIGAMA = (() => {
       if (!ps.configured) return { ...base, state: "not-configured" };
       if (!ps.signedIn) return { ...base, state: "signed-out" };
       if (this.state.linkDenied) return { ...base, state: "link-denied" };
-      if (this.state.linkedUserId !== ps.userId || !safeBool(() => api.isLinked(this.manifest.gameId))) return { ...base, state: "needs-link" };
+      const key = accountKeyOf(ps);
+      base.pending = this.state.queue.filter((e) => e.acct != null && sameAccount(e.acct, ps)).length + (firstLink ? noAcct : 0);
+      if (!sameAccount(this.state.linkedUserId, ps) || !safeBool(() => api.isLinked(this.manifest.gameId))) return { ...base, state: "needs-link" };
       if (this.busy) return { ...base, state: "syncing" };
-      if (this.state.lastError && this.state.queue.length) return { ...base, state: "error" };
-      return { ...base, state: this.state.queue.length || this.state.snapshotFor !== ps.userId ? "pending" : "synced" };
+      if (this.state.lastError && base.pending) return { ...base, state: "error" };
+      return { ...base, state: base.pending || !sameAccount(this.state.snapshotFor, ps) || key == null ? "pending" : "synced" };
     }
     on(ev, cb) {
       var _a;
@@ -506,21 +884,28 @@ var HELLVAULT_OBSIGAMA = (() => {
     /** Sends what is queued. Safe to call any time; does nothing when not connected. */
     async flush(o = {}) {
       if (!this.state.connect || this.destroyed) return this.notifyStatus();
-      if (this.flushing) {
+      if (o.interactive) this.wantInteractive = true;
+      if (this.running) {
         this.again = true;
-        return;
+        return this.running;
       }
-      this.flushing = true;
-      try {
-        do {
-          this.again = false;
-          await this.flushOnce(!!o.interactive);
-        } while (this.again && !this.destroyed);
-      } finally {
-        this.flushing = false;
-        this.busy = false;
-        this.notifyStatus();
-      }
+      this.running = (async () => {
+        this.flushing = true;
+        try {
+          do {
+            this.again = false;
+            const interactive = this.wantInteractive;
+            this.wantInteractive = false;
+            await this.flushOnce(interactive);
+          } while (this.again && !this.destroyed);
+        } finally {
+          this.flushing = false;
+          this.busy = false;
+          this.running = null;
+          this.notifyStatus();
+        }
+      })();
+      return this.running;
     }
     destroy() {
       if (this.destroyed) return;
@@ -541,75 +926,128 @@ var HELLVAULT_OBSIGAMA = (() => {
       const ps = safe(() => api.getStatus());
       if (!ps || !ps.enabled || !ps.configured || !ps.signedIn || !ps.userId) return;
       if (this.state.linkDenied && !interactive) return;
-      if (this.state.linkedUserId !== ps.userId || !safeBool(() => api.isLinked(this.manifest.gameId))) {
+      const key = accountKeyOf(ps);
+      if (!sameAccount(this.state.linkedUserId, ps) || !safeBool(() => api.isLinked(this.manifest.gameId))) {
         if (!interactive) return;
-        const res = await api.requestLink({ gameId: this.manifest.gameId, pluginId: this.manifest.pluginId, name: this.manifest.name, manifest: this.manifest });
+        const importLocal = this.state.linkedUserId != null && !sameAccount(this.state.linkedUserId, ps);
+        const unassigned = this.state.queue.filter((e) => e.acct == null).length;
+        const res = await api.requestLink({ gameId: this.manifest.gameId, pluginId: this.manifest.pluginId, name: this.manifest.name, manifest: this.manifest, importLocal, unassigned });
         if (!res.ok) {
           if (res.error === "denied") this.state.linkDenied = true;
           this.state.lastError = res.message ?? res.error;
           await this.persist();
           return;
         }
-        this.state.linkedUserId = res.userId;
+        const now = safe(() => api.getStatus());
+        if (!now || accountKeyOf(now) !== key) return;
+        this.state.linkedUserId = key;
         this.state.linkDenied = false;
         this.state.snapshotFor = null;
+        for (const e of this.state.queue) if (e.acct == null) e.acct = key;
       }
-      if (this.state.snapshotFor !== ps.userId) {
+      this.adoptAccountKey(ps);
+      if (!sameAccount(this.state.snapshotFor, ps)) {
         const at = this.now();
-        this.state.queue = replaceWithSnapshot(this.state.queue, { idem: newIdem(at), at, type: "snapshot", payload: snapshotPayload(this.state) });
-        this.state.snapshotFor = ps.userId;
+        const pending = pendingDeltas(this.state.queue, key, (id) => mergeCap(findStat(this.manifest, id)));
+        this.state.queue = insertSnapshot(this.state.queue, { idem: newIdem(at), at, type: "snapshot", acct: key, payload: snapshotPayload(this.state, this.manifest, pending) });
+        this.state.snapshotFor = key;
       }
-      this.state.queue = compact(this.state.queue, (id) => isSum(findStat(this.manifest, id)));
-      if (!this.state.queue.length) {
+      this.state.queue = compact(this.state.queue, (id) => mergeCap(findStat(this.manifest, id)));
+      const batched = safeBool(() => (api.features ?? []).includes(FEATURE_BATCHED_EVENTS));
+      const batch = takeBatch(this.state.queue, void 0, { acct: key, batched, cap: (id) => mergeCap(findStat(this.manifest, id)) });
+      if (!batch.length) {
         await this.persist();
         return;
       }
       this.busy = true;
       this.notifyStatus();
-      const batch = takeBatch(this.state.queue);
-      await this.persist();
+      if (!await this.persist()) {
+        this.busy = false;
+        this.state.lastError = "local save failed";
+        this.state.attempts++;
+        this.scheduleRetry(backoffMs(this.state.attempts));
+        return;
+      }
+      if (!this.stillSendable(api, key)) {
+        this.busy = false;
+        return;
+      }
       let resp;
       try {
         resp = await api.submit({
           gameId: this.manifest.gameId,
           pluginId: this.manifest.pluginId,
           manifestVersion: this.manifest.manifestVersion,
-          events: batch.map(({ sent: _s, ...e }) => e)
+          events: batch,
+          sdk: SDK_VERSION,
+          accountKey: key
+          // hubs that know it refuse the batch unless this account is the one signed in, and pin its auth
         });
       } catch (e) {
         resp = { ok: false, error: "network", message: String(e?.message ?? e) };
       }
       this.busy = false;
       if (resp.ok) {
-        const { queue, rejected } = applyResults(this.state.queue, resp.results);
-        const accepted = this.state.queue.length - queue.length - rejected.length;
+        const { queue, rejected, done } = applyResults(this.state.queue, resp.results);
         this.state.queue = queue;
         this.state.attempts = 0;
         this.state.lastError = null;
         this.state.lastSyncAt = this.now();
-        this.state.server = { ...resp.stats };
+        const sameStill = this.stillSendable(api, key);
+        if (sameStill) this.state.server = { ...resp.stats };
         for (const id of resp.unlocked) {
           if (applyAchievement(this.state, this.manifest, id, this.now())) this.emit("achievement", { id, source: "server" });
         }
-        for (const b of resp.badges ?? []) this.emit("badge", b);
+        if (sameStill) for (const b of resp.badges ?? []) this.emit("badge", b);
         if (rejected.length) this.log("[OBSIGAMA SDK] rejected by server:", rejected);
         this.clearRetry();
         await this.persist();
-        this.emit("synced", { accepted, rejected });
-        if (this.state.queue.length && resp.results.length) this.again = true;
+        this.emit("synced", { accepted: Math.max(0, done - rejected.length), rejected });
+        const more = this.state.queue.some((e) => e.acct === key);
+        if (more && done > 0) this.again = true;
+        else if (more) {
+          this.state.attempts++;
+          this.scheduleRetry(backoffMs(this.state.attempts));
+        }
         return;
       }
       this.state.lastError = resp.message ?? resp.error;
-      if (resp.error === "not-linked") this.state.linkedUserId = null;
+      if (resp.error === "not-linked" && this.stillSendable(api, key, false)) this.state.linkedUserId = null;
       if (resp.error === "network" || resp.error === "server" || resp.error === "rate-limited") {
         this.state.attempts++;
         this.scheduleRetry(resp.retryAfterMs ?? backoffMs(this.state.attempts));
       }
       await this.persist();
     }
-    queue(events) {
-      if (!this.state.connect || !events.length) return;
-      if (enqueue(this.state.queue, events)) this.state.snapshotFor = null;
+    /** The account signed in (and, unless `checkLink` is false, allowed for this game) is still `key`. */
+    stillSendable(api, key, checkLink = true) {
+      const now = safe(() => api.getStatus());
+      if (!now || !now.enabled || !now.configured || !now.signedIn || !now.userId) return false;
+      if (accountKeyOf(now) !== key) return false;
+      return !checkLink || safeBool(() => api.isLinked(this.manifest.gameId));
+    }
+    /** Older hubs identify accounts by user id, 1.2.0+ by server + user id: upgrade stored ids in place. */
+    adoptAccountKey(ps) {
+      const key = accountKeyOf(ps);
+      if (!key || key === ps.userId) return;
+      if (this.state.linkedUserId === ps.userId) this.state.linkedUserId = key;
+      if (this.state.snapshotFor === ps.userId) this.state.snapshotFor = key;
+      for (const e of this.state.queue) if (e.acct === ps.userId) e.acct = key;
+    }
+    queue(events, owner) {
+      if (!events.length) return;
+      const acct = owner !== void 0 ? owner : this.accountForNewEvents();
+      for (const e of events) e.acct = acct;
+      this.state.queue.push(...events);
+      if (this.state.queue.length > ROLLUP_AT) {
+        const r = relieve(this.state.queue, {
+          mergeCap: (id) => mergeCap(findStat(this.manifest, id)),
+          agg: (id) => findStat(this.manifest, id)?.agg,
+          boardSort: (lb) => findBoard(this.manifest, lb)?.sort
+        }, this.now());
+        this.state.queue = r.queue;
+        if (r.lost) this.state.snapshotFor = null;
+      }
     }
     afterLocalChange(at, save = true) {
       for (const id of evaluateRules(this.state, this.manifest, at)) this.emit("achievement", { id, source: "local" });
@@ -677,10 +1115,26 @@ var HELLVAULT_OBSIGAMA = (() => {
         }
       }
     }
+    /** Resolves true when written, false when the write failed (logged; never reported as saved). */
     persist() {
       const snapshot = JSON.parse(JSON.stringify(this.state));
-      this.saving = this.saving.then(() => this.storage.save(snapshot)).catch((e) => this.log("[OBSIGAMA SDK] save failed", e));
-      return this.saving;
+      const ops = [...this.unsaved];
+      const write = this.saving.then(() => this.storage.save(snapshot)).then(
+        () => {
+          for (const o of ops) {
+            this.unsaved.delete(o);
+            this.saveFailed.delete(o);
+          }
+          return true;
+        },
+        (e) => {
+          for (const o of ops) if (this.unsaved.has(o)) this.saveFailed.add(o);
+          this.log("[OBSIGAMA SDK] save failed", e);
+          return false;
+        }
+      );
+      this.saving = write.then(() => void 0);
+      return write;
     }
     saveSoon() {
       if (this.saveTimer != null || this.destroyed) return;
@@ -688,6 +1142,7 @@ var HELLVAULT_OBSIGAMA = (() => {
         this.saveTimer = null;
         void this.persist();
       }, 1e3);
+      if (this.saveTimer == null) void this.persist();
     }
     scheduleRetry(ms) {
       this.clearRetry();
@@ -703,11 +1158,21 @@ var HELLVAULT_OBSIGAMA = (() => {
       }
     }
     timer(cb, ms) {
-      return this.opts.setTimer ? this.opts.setTimer(cb, ms) : setTimeout(cb, ms);
+      if (this.opts.setTimer) return this.opts.setTimer(cb, ms);
+      try {
+        return window.setTimeout(cb, ms);
+      } catch {
+        return null;
+      }
     }
     clear(h) {
       if (this.opts.clearTimer) this.opts.clearTimer(h);
-      else clearTimeout(h);
+      else if (h != null) {
+        try {
+          window.clearTimeout(h);
+        } catch {
+        }
+      }
     }
     safe(fn) {
       try {
@@ -720,8 +1185,23 @@ var HELLVAULT_OBSIGAMA = (() => {
       (this.opts.log ?? console.warn)(...a);
     }
   };
-  function isSum(d) {
-    return !!d && (d.agg === "sum" || d.agg === "count");
+  function accountForNewEvents(connect, linked, ps) {
+    if (!connect || linked == null) return null;
+    if (!ps || !ps.enabled || !ps.configured) return linked;
+    if (!ps.signedIn || !ps.userId) return null;
+    return sameAccount(linked, ps) ? accountKeyOf(ps) : null;
+  }
+  function accountKeyOf(ps) {
+    return ps.accountKey ?? ps.userId ?? null;
+  }
+  function sameAccount(stored, ps) {
+    if (stored == null) return false;
+    return stored === accountKeyOf(ps) || ps.userId != null && stored === ps.userId;
+  }
+  function mergeCap(d) {
+    if (!d || d.agg !== "sum" && d.agg !== "count") return false;
+    const cap = d.maxDelta ?? SERVER_DEFAULT_MAX_DELTA;
+    return Number.isFinite(cap) && cap > 0 ? cap : false;
   }
   function safe(fn) {
     try {
@@ -757,7 +1237,11 @@ var HELLVAULT_OBSIGAMA = (() => {
       },
       pending: (n) => `${n} pending`,
       last: (d) => `last sync ${d}`,
-      as: (u) => `as ${u}`
+      as: (u) => `as ${u}`,
+      unassigned: (n) => `${n} not assigned to an account`,
+      assignName: "Results not assigned to an account",
+      assignDesc: (n, u, p) => `${n} result(s) on this device belong to no ${p} account yet (played while sync was off, while signed out, or while another account was signed in). They are kept here until you choose.${u ? ` Add them to @${u}?` : ` Sign in to ${p} to add them to your account.`}`,
+      assignBtn: (u) => u ? `Add to @${u}` : "Add to my account"
     },
     ru: {
       name: (p) => `\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043A ${p}`,
@@ -780,7 +1264,11 @@ var HELLVAULT_OBSIGAMA = (() => {
       },
       pending: (n) => `\u0432 \u043E\u0447\u0435\u0440\u0435\u0434\u0438: ${n}`,
       last: (d) => `\u043F\u043E\u0441\u043B\u0435\u0434\u043D\u044F\u044F: ${d}`,
-      as: (u) => `\u043A\u0430\u043A ${u}`
+      as: (u) => `\u043A\u0430\u043A ${u}`,
+      unassigned: (n) => `\u0431\u0435\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430: ${n}`,
+      assignName: "\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442\u044B \u0431\u0435\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430",
+      assignDesc: (n, u, p) => `\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442\u043E\u0432 \u043D\u0430 \u044D\u0442\u043E\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0435, \u0435\u0449\u0451 \u043D\u0435 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D\u043D\u044B\u0445 \u043A \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0443 ${p}: ${n} (\u0441\u044B\u0433\u0440\u0430\u043D\u044B \u043F\u0440\u0438 \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u043D\u043E\u0439 \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u0438, \u0431\u0435\u0437 \u0432\u0445\u043E\u0434\u0430 \u0438\u043B\u0438 \u043F\u043E\u0434 \u0434\u0440\u0443\u0433\u0438\u043C \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u043E\u043C). \u041E\u043D\u0438 \u0445\u0440\u0430\u043D\u044F\u0442\u0441\u044F \u0437\u0434\u0435\u0441\u044C, \u043F\u043E\u043A\u0430 \u0432\u044B \u043D\u0435 \u0440\u0435\u0448\u0438\u0442\u0435.${u ? ` \u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0438\u0445 \u0432 @${u}?` : ` \u0412\u043E\u0439\u0434\u0438\u0442\u0435 \u0432 ${p}, \u0447\u0442\u043E\u0431\u044B \u0434\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0438\u0445 \u0432 \u0441\u0432\u043E\u0439 \u0430\u043A\u043A\u0430\u0443\u043D\u0442.`}`,
+      assignBtn: (u) => u ? `\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0432 @${u}` : "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0432 \u043C\u043E\u0439 \u0430\u043A\u043A\u0430\u0443\u043D\u0442"
     }
   };
   function statusText(s, lang = "en") {
@@ -789,6 +1277,7 @@ var HELLVAULT_OBSIGAMA = (() => {
     const parts = [typeof v === "function" ? v(s.platformName) : v];
     if (s.username && (s.state === "synced" || s.state === "pending")) parts.push(t.as("@" + s.username));
     if (s.pending && s.state !== "off") parts.push(t.pending(s.pending));
+    if (s.unassigned) parts.push(t.unassigned(s.unassigned));
     if (s.lastSyncAt) parts.push(t.last(new Date(s.lastSyncAt).toLocaleString(lang)));
     if (s.lastError && (s.state === "error" || s.state === "pending")) parts.push(`(${s.lastError})`);
     return parts.join(" \xB7 ");
@@ -817,7 +1306,26 @@ var HELLVAULT_OBSIGAMA = (() => {
       b.setButtonText(t.open(p));
       b.onClick(() => client.openPlatform());
     });
-    const render = (s) => statusRow.setDesc(statusText(s, opts.lang));
+    const assignRow = new Setting2(containerEl);
+    assignRow.setName(t.assignName);
+    assignRow.addButton((b) => {
+      b.setButtonText(t.assignBtn(null));
+      b.onClick(() => {
+        void client.assignUnassigned();
+      });
+    });
+    const render = (s) => {
+      statusRow.setDesc(statusText(s, opts.lang));
+      const show = s.unassigned > 0 && s.state !== "off";
+      if (assignRow.settingEl) assignRow.settingEl.hidden = !show;
+      const who = s.state === "signed-out" || s.state === "not-configured" || s.state === "platform-disabled" || s.state === "no-platform" ? null : s.username;
+      assignRow.setDesc(t.assignDesc(s.unassigned, who, p));
+      const btn = assignRow.settingEl?.querySelector("button");
+      if (btn) {
+        btn.textContent = t.assignBtn(who);
+        btn.disabled = !who;
+      }
+    };
     render(client.getStatus());
     return client.on("status", render);
   }
