@@ -14,6 +14,11 @@
 - Limitation: the current SDK and server session format has no outcome field, so the profile counts victory, defeat and abandoned sessions equally as runs. Telling them apart on the server needs a small protocol and schema extension (not done here; production stays unchanged).
 - Runs and play time lost earlier by SDK 0.1.x are not restored.
 - Known limits of SDK 0.2.0 (fixing them needs a shared SDK change, proposed separately): the SDK does not report a failed write of its sync file, and its event keys are random. In the rare case Obsidian closes exactly between "finalizing" and the SDK write, that run's session is not sent (never sent twice); a run whose SDK write cannot be confirmed is marked "uncertain" and is not resent.
+## Unreleased: OBSIGAMA SDK 0.2.1 (draft)
+
+- Update the vendored OBSIGAMA SDK from 0.2.0 to 0.2.1, copied byte-for-byte from NOMBER/ObsiGama `packages/sdk` at commit `aa2bad34f82f86f738bb1d7e786725f548a6f0d9` (branch `stage-1-reliability-security`). SDK 0.2.1 is not published as a stable release.
+- SDK 0.2.1 adds optional reliable operations (`endRun({ opId })`): a repeated call never adds a second set of results, a failed write of `obsigama-sync.json` is reported instead of hidden, and nothing is sent before it is written. Without `opId` it behaves as 0.2.0; the game code of this update does not change.
+- The sync file gets a new `ops` field; files of SDK 0.2.0 load as is. Saves are not changed.
 
 ## Unreleased: OBSIGAMA SDK 0.2.0 (draft)
 

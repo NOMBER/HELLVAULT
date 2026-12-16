@@ -35,6 +35,8 @@ jobs:
           cache: npm
       - name: Install dependencies from the lockfile
         run: npm ci
+      - name: Vendored OBSIGAMA SDK is an unmodified copy (src/obsigama/sdk/SHA256SUMS = shared SDK packages/sdk)
+        run: cd src/obsigama/sdk && sha256sum -c SHA256SUMS
       - name: Production build (must reproduce the committed main.js)
         run: |
           npm run build
@@ -64,8 +66,8 @@ jobs:
               if not p.is_file() or p.stat().st_size == 0:
                   errors.append(f'{name} is missing or empty')
           main = Path('main.js').read_text(encoding='utf-8')
-          if 'SDK_VERSION = "0.2.0"' not in main:
-              errors.append('main.js does not contain the vendored OBSIGAMA SDK 0.2.0')
+          if 'SDK_VERSION = "0.2.1"' not in main:
+              errors.append('main.js does not contain the vendored OBSIGAMA SDK 0.2.1')
           # never ship keys or tokens (patterns only; nothing is printed)
           for pattern in [r'service_role', r'sb_secret_[A-Za-z0-9]', r'ghp_[A-Za-z0-9]{20}', r'github_pat_[A-Za-z0-9_]{20}', r'eyJhbGciOi[A-Za-z0-9_-]{10}', r'-----BEGIN [A-Z ]*PRIVATE KEY-----']:
               if re.search(pattern, main):
