@@ -37,7 +37,8 @@ function fakeHub() {
         const k = st.accountKey + "|" + e.idem;
         if (server.seen.has(k)) { results.push({ idem: e.idem, status: "duplicate" }); continue; }
         server.seen.add(k);
-        if (e.type === "session") server.sessions.push({ acct: st.accountKey, ms: e.payload.durationMs, idem: e.idem });
+        if (e.type === "session") server.sessions.push({ acct: st.accountKey, ms: e.payload.durationMs, idem: e.idem, count: 1 });
+        if (e.type === "sessions") server.sessions.push({ acct: st.accountKey, ms: e.payload.durationMs, idem: e.idem, count: e.payload.count });
         if (e.type === "stat") server.stats.push({ acct: st.accountKey, id: e.payload.id, value: e.payload.value });
         results.push({ idem: e.idem, status: "accepted" });
       }
@@ -68,6 +69,18 @@ function fakeVault(files = new Map()) {
   };
   return { files, faults, adapter };
 }
+/** The app is killed at a write: `before` drops the matching write and everything after it, `after` keeps the matching
+ * write and drops everything after it (all files: a killed app writes nothing more). */
+function crashAt(v, match, mode = "after") {
+  const orig = v.adapter.write; let dead = false;
+  v.adapter.write = async (n, t) => {
+    if (dead) return;
+    if (match(n, t)) { dead = true; if (mode === "before") return; }
+    return orig(n, t);
+  };
+}
+const isRuns = (n) => /obsigama-runs\.json(\.bak)?$/.test(n);
+const isSync = (n) => /obsigama-sync\.json(\.bak)?$/.test(n);
 const pluginFor = (v, hub) => ({ app: { vault: { adapter: v.adapter, configDir: ".obsidian" }, plugins: { getPlugin: (id) => (id === "obsigama" && hub ? { api: hub.api } : null) } }, manifest: { id: "vault-shards" }, register() {} });
 const settle = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 const data = () => context.mergeData(null);
@@ -156,38 +169,104 @@ test("outcomes: victory, defeat, abandoned; a finished run that is replaced or a
 
 // ---------- Crash safety (fault injection) ----------
 
-test("crash after the write-ahead record, before the SDK saved the session: not sent twice, the run stays marked", async () => {
+test("crash before the journal write: nothing was handed over; the saved run is finished again and counted once", async () => {
+  const v = fakeVault(); const d = data();
+  const b = await boot(v, null, d);
+  b.viewRun("arena", null, false, "c0"); b.recordActiveTime(30); b.flushActiveTime(); await settle();
+  crashAt(v, (n, t) => isRuns(n) && t.includes('"pending"'), "before");
+  await b.endRun(d, "arena", { kills: 1, time: 30, runId: "c0" }); await settle();
+  b.client.destroy();
+  const r = await restart(v, null, d);
+  await r.b.recovery;
+  assert.equal(r.b.runRecords().c0.state, "open");
+  assert.equal(S(r.b), "[]");
+  r.b.viewRun("arena", saved("c0", "arena", 30), false, "c0"); // data.json was not saved either: the run continues
+  await r.b.endRun(d, "arena", { kills: 1, time: 30, runId: "c0" }); await settle();
+  assert.equal(S(r.b), "[30000]");
+  r.b.client.destroy();
+});
+
+test("crash after the journal write, before the SDK saved: recovered after restart with the same op id and payload", async () => {
   const v = fakeVault(); const d = data();
   const b = await boot(v, null, d);
   b.viewRun("arena", null, false, "c1"); b.recordActiveTime(30); b.flushActiveTime(); await settle();
-  v.faults.freeze = /obsigama-sync\.json/; // the SDK file never reaches the disk again (app killed)
-  await b.endRun(d, "arena", { kills: 1, time: 30, runId: "c1" });
-  await settle(); b.client.destroy();
-  const r = await restart(v, null, d);
-  assert.equal(r.b.runRecords().c1.state, "final", "the record says final, the SDK file lost the session");
-  assert.equal(S(r.b), "[]", "a lost session is not invented after the restart");
+  d.progress.stats.kills = 4;
+  crashAt(v, (n, t) => isRuns(n) && t.includes('"pending"'), "after");
+  await b.endRun(d, "arena", { kills: 4, time: 30, completedWave: 2, runId: "c1" }); await settle();
+  b.client.destroy();
+  assert.equal(S(b), "[30000]", "in memory only");
+  const r = await restart(v, null, data()); // the game state changed meanwhile: the payload must not be recomputed
+  await r.b.recovery; await settle();
+  const rec = r.b.runRecords().c1;
+  assert.equal(rec.state, "final");
+  assert.equal(rec.payload.opId, "hv:c1:final");
+  assert.equal(S(r.b), "[30000]", "exactly one session after recovery");
+  const ev = q(r.b);
+  assert.equal(ev.find((e) => e.type === "session").idem, "hv:c1:final#0");
+  assert.equal(ev.find((e) => e.type === "session").at, rec.payload.at, "original event time");
+  assert.equal(ev.filter((e) => e.type === "stat" && e.payload.id === "kills").reduce((a, e) => a + e.payload.value, 0), 4, "journaled stat delta");
+  assert.equal(ev.filter((e) => e.type === "score" && e.payload.lb === "arena_wave")[0].payload.value, 2, "journaled score");
   r.b.client.destroy();
+  const r2 = await restart(r.v, null, data()); await r2.b.recovery; await settle();
+  assert.equal(S(r2.b), "[30000]", "a further restart adds nothing");
+  r2.b.client.destroy();
 });
 
-test("crash after the SDK saved the session, before the record said final: exactly one session", async () => {
+test("crash after the SDK saved, before the journal said final: the repeat is a duplicate, exactly one session", async () => {
   const v = fakeVault(); const d = data();
   const b = await boot(v, null, d);
   b.viewRun("linear", null, false, "c2"); b.recordActiveTime(50); b.flushActiveTime(); await settle();
-  const orig = v.adapter.write; let runsWrites = 0;
-  v.adapter.write = async (n, t) => { if (/obsigama-runs\.json(\.bak)?$/.test(n) && ++runsWrites > 2) return; return orig(n, t); }; // the "final" write is lost
-  await b.endRun(d, "linear", { kills: 1, time: 50, runId: "c2" });
-  await settle(); b.client.destroy();
+  d.progress.stats.kills = 3;
+  crashAt(v, (n, t) => isSync(n) && t.includes("hv:c2:final"), "after");
+  await b.endRun(d, "linear", { kills: 3, time: 50, runId: "c2" }); await settle();
+  b.client.destroy();
+  const onDisk = [".bak", ""].map((x) => JSON.parse(v.files.get(".obsidian/plugins/vault-shards/obsigama-runs.json" + x))).sort((a, b) => b._seq - a._seq)[0];
+  assert.equal(onDisk.runs.c2.state, "pending", "journal still pending on disk");
   const r = await restart(v, null, d);
-  assert.equal(r.b.runRecords().c2.state, "uncertain");
-  assert.equal(S(r.b), "[50000]", "the SDK queue has the session once");
-  // the game state was older than the finalization (data.json not saved): the player wins the same run again
-  r.b.viewRun("linear", saved("c2", "linear", 50), false, "c2");
-  assert.equal(await r.b.endRun(d, "linear", { kills: 1, time: 50, runId: "c2" }), false);
-  await settle(); assert.equal(S(r.b), "[50000]", "no second session");
+  await r.b.recovery; await settle();
+  assert.equal(r.b.runRecords().c2.state, "final");
+  assert.equal(S(r.b), "[50000]");
+  assert.equal(r.b.client.getStats().kills, 3, "stats applied once");
+  assert.equal(q(r.b).filter((e) => e.type === "stat" && e.payload.id === "runs").length, 1);
   r.b.client.destroy();
 });
 
-test("the write-ahead record cannot be written: nothing is sent, the error is kept, the session is sent once later", async () => {
+test("SDK write error: not final, nothing sent; retried with the same op after the error; also across a restart", async () => {
+  const hub = fakeHub(); const v = fakeVault(); const d = data();
+  const b = await boot(v, hub, d);
+  await b.client.setConnect(true); await settle();
+  b.viewRun("story", null, false, "c5"); b.recordActiveTime(20); b.flushActiveTime(); await settle(60);
+  v.faults.fail = /obsigama-sync\.json/;
+  assert.equal(await b.endRun(d, "story", { kills: 1, time: 20, runId: "c5" }), false, "not reported as done");
+  await settle(60);
+  assert.equal(b.runRecords().c5.state, "pending");
+  assert.equal(b.runRecords().c5.error, "sdk-save-failed");
+  assert.equal(hub.server.sessions.length, 0, "nothing sent while the SDK file cannot be written");
+  b.flushPartial(d); await settle(60); // retry while the disk still fails
+  assert.equal(b.runRecords().c5.state, "pending");
+  b.client.destroy();
+  // restart while the SDK file is still broken on disk, then the disk works again
+  const r = await restart(v, hub, d); await r.b.recovery; await r.b.client.syncNow(); await settle(80);
+  assert.equal(r.b.runRecords().c5.state, "final");
+  assert.equal(JSON.stringify(hub.server.sessions.map((s) => [s.acct, s.ms, s.idem])), JSON.stringify([[A, 20000, "hv:c5:final#0"]]));
+  r.b.client.destroy();
+});
+
+test("SDK write error, same process: the retry after the error saves and sends exactly once", async () => {
+  const hub = fakeHub(); const v = fakeVault(); const d = data();
+  const b = await boot(v, hub, d);
+  await b.client.setConnect(true); await settle();
+  b.viewRun("story", null, false, "c6"); b.recordActiveTime(20); await settle(60);
+  v.faults.fail = /obsigama-sync\.json/;
+  await b.endRun(d, "story", { kills: 1, time: 20, runId: "c6" }); await settle();
+  v.faults.fail = null;
+  b.flushPartial(d); await settle(80); await b.client.syncNow(); await settle(60);
+  assert.equal(b.runRecords().c6.state, "final");
+  assert.equal(hub.server.sessions.length, 1);
+  b.client.destroy();
+});
+
+test("the journal cannot be written: nothing is sent, the error is kept, the session is sent once later", async () => {
   const v = fakeVault(); const d = data();
   const b = await boot(v, null, d);
   b.viewRun("story", null, false, "c4"); b.recordActiveTime(20); b.flushActiveTime(); await settle();
@@ -205,6 +284,46 @@ test("the write-ahead record cannot be written: nothing is sent, the error is ke
   b.client.destroy();
 });
 
+test("concurrent finalization of one run (double end, end + recovery): one set of events", async () => {
+  const v = fakeVault(); const d = data();
+  const b = await boot(v, null, d);
+  b.viewRun("arena", null, false, "cc"); b.recordActiveTime(12);
+  const rs = await Promise.all([
+    b.endRun(d, "arena", { kills: 1, time: 12, runId: "cc" }),
+    b.endRun(d, "arena", { kills: 1, time: 12, runId: "cc" }),
+    b.discardRun(d, "arena", saved("cc", "arena", 12)),
+  ]);
+  await settle();
+  assert.deepEqual(rs.filter(Boolean).length, 1);
+  assert.equal(S(b), "[12000]");
+  // recovery racing a completion of the same pending record
+  b.viewRun("arena", null, false, "cd"); b.recordActiveTime(7);
+  crashAt(v, (n, t) => isSync(n) && t.includes("hv:cd:final"), "after");
+  await b.endRun(d, "arena", { kills: 1, time: 7, runId: "cd" }); await settle();
+  b.client.destroy();
+  const r = await restart(v, null, d);
+  await Promise.all([r.b.recovery, r.b.recoverPending()]); await settle();
+  assert.equal(S(r.b), "[12000,7000]");
+  r.b.client.destroy();
+});
+
+test("one op id with a different payload (edited journal): refused as a conflict, nothing changes, no second session", async () => {
+  const v = fakeVault(); const d = data();
+  const b = await boot(v, null, d);
+  b.viewRun("linear", null, false, "cf"); b.recordActiveTime(40); await settle();
+  crashAt(v, (n, t) => isSync(n) && t.includes("hv:cf:final"), "after");
+  await b.endRun(d, "linear", { kills: 1, time: 40, runId: "cf" }); await settle();
+  b.client.destroy();
+  for (const n of [".obsidian/plugins/vault-shards/obsigama-runs.json", ".obsidian/plugins/vault-shards/obsigama-runs.json.bak"]) {
+    const j = JSON.parse(v.files.get(n)); j.runs.cf.payload.durationMs = 99000; v.files.set(n, JSON.stringify(j));
+  }
+  const r = await restart(v, null, d); await r.b.recovery; await settle();
+  assert.equal(r.b.runRecords().cf.state, "pending");
+  assert.equal(r.b.runRecords().cf.error, "conflict");
+  assert.equal(S(r.b), "[40000]", "the stored operation is unchanged");
+  r.b.client.destroy();
+});
+
 test("server applied the batch but the answer was lost: the resend uses the same idempotency keys and counts once", async () => {
   const hub = fakeHub(); const v = fakeVault(); const d = data();
   const b = await boot(v, hub, d);
@@ -218,6 +337,7 @@ test("server applied the batch but the answer was lost: the resend uses the same
   const r = await restart(v, hub, d); await r.b.client.syncNow(); await settle(80);
   assert.equal(hub.server.sessions.length, 1, "the server counted the session once");
   assert.equal(hub.server.sessions[0].idem, idem, "the resend carried the original key");
+  assert.equal(idem, "hv:c3:final#0", "deterministic key of the run's operation");
   assert.equal(S(r.b), "[]", "acknowledged as duplicate and removed from the queue");
   r.b.client.destroy();
 });
@@ -242,7 +362,18 @@ test("A plays and saves, B signs in and finishes: B's session has only B's time;
   assert.equal(aTime, 30000, "A's active time stays bound to A (waits in the queue until A is signed in again)");
   assert.equal(hub.server.stats.filter((s) => s.id === "playtime_ms" && s.acct === B).reduce((a, s) => a + s.value, 0), 20000);
   assert.equal(b.runRecords().o1.keptMs, 30000);
+  assert.equal(JSON.stringify(b.keptLocalTime()), JSON.stringify({ ["acct:" + A]: 30000 }), "A's 30 s are kept locally for A");
+  assert.equal(b.client.getServerStats().playtime_ms ?? 0, 0, "not shown as synced profile statistics");
+  // 60 more finished runs: the journal prunes old final entries, the kept record stays
+  for (let i = 0; i < 60; i++) { b.viewRun("arena", null, false, "x" + i); b.recordActiveTime(1); await b.endRun(d, "arena", { kills: 0, time: 1, runId: "x" + i }); }
+  await settle(80);
+  assert.equal(b.runRecords().o1, undefined, "the run entry was pruned");
+  assert.equal(b.keptLocalTime()["acct:" + A], 30000);
   b.client.destroy();
+  const r = await restart(v, hub, d);
+  assert.equal(r.b.keptLocalTime()["acct:" + A], 30000, "durable across a restart");
+  assert.equal(hub.server.sessions.filter((s) => s.acct === B).reduce((a, s) => a + s.ms, 0), 20000 + 60000, "B never got A's time");
+  r.b.client.destroy();
 });
 
 test("A signs out and finishes offline: the session waits unassigned and is sent only after Add to @user", async () => {
@@ -302,6 +433,59 @@ test("account switch during active play: unreported time and kills of A are not 
   assert.equal(hub.server.stats.filter((s) => s.id === "kills").reduce((a, s) => a + s.value, 0), 2, "only B's 2 kills");
   assert.equal(hub.server.stats.filter((s) => s.id === "playtime_ms").reduce((a, s) => a + s.value, 0), 5000);
   b.client.destroy();
+});
+
+test("recovery after an account switch keeps the original owner of the pending result", async () => {
+  const hub = fakeHub(); const v = fakeVault(); const d = data();
+  const b = await boot(v, hub, d);
+  await b.client.setConnect(true); await settle();
+  b.viewRun("story", null, false, "os"); b.recordActiveTime(30); await settle();
+  crashAt(v, (n, t) => isRuns(n) && t.includes('"pending"'), "after");
+  hub.st.enabled = false; // the killed app sends nothing either
+  await b.endRun(d, "story", { kills: 1, time: 30, runId: "os" }); await settle();
+  b.client.destroy();
+  hub.st.enabled = true;
+  hub.as(B); await settle();
+  await hub.api.requestLink({ gameId: "hellvault" }); // B allowed the game too
+  const r = await restart(v, hub, d); await r.b.recovery; await r.b.client.syncNow(); await settle(80);
+  assert.equal(r.b.runRecords().os.payload.acct, A);
+  assert.equal(hub.server.sessions.length, 0, "B gets nothing");
+  hub.as(A); await settle(); await r.b.client.syncNow(); await settle(80);
+  assert.equal(JSON.stringify(hub.server.sessions.map((s) => [s.acct, s.ms])), JSON.stringify([[A, 30000]]));
+  r.b.client.destroy();
+});
+
+test("long offline: 600 runs (journal pruning, SDK roll-ups, >500 ops) are counted exactly once each", async () => {
+  const hub = fakeHub(); const v = fakeVault(); const d = data();
+  const b = await boot(v, hub, d);
+  await b.client.setConnect(true); await settle();
+  hub.st.enabled = false;
+  for (let i = 0; i < 600; i++) { b.viewRun("arena", null, false, "L" + i); b.recordActiveTime(2); await b.endRun(d, "arena", { kills: 0, time: 2, runId: "L" + i }); }
+  await settle(80);
+  assert.ok(q(b).some((e) => e.type === "sessions"), "rolled up");
+  assert.equal(b.client.getOp("hv:L0:final").state, "queued");
+  hub.st.enabled = true;
+  for (let i = 0; i < 10 && b.client.getStatus().pending; i++) { await b.client.syncNow(); await settle(20); }
+  const runs = hub.server.sessions.reduce((a, s) => a + s.count, 0), ms = hub.server.sessions.reduce((a, s) => a + s.ms, 0);
+  assert.equal(runs, 600); assert.equal(ms, 1_200_000);
+  assert.equal(b.client.getOp("hv:L0:final").state, "acknowledged");
+  b.client.destroy();
+});
+
+test("old data: an uncertain record of an earlier test build is never sent; a 0.2.0 sync file with a queue syncs once", async () => {
+  const hub = fakeHub(); const v = fakeVault(); const d = data();
+  const dir = ".obsidian/plugins/vault-shards/";
+  v.files.set(dir + "obsigama-runs.json", JSON.stringify({ v: 2, lastLinked: A, runs: { old: { mode: "story", state: "pending", outcome: "victory", op: "hv:old:final", ms: { ["acct:" + A]: 30000 }, durationMs: 30000, at: 1 } } }));
+  v.files.set(dir + "obsigama-sync.json", JSON.stringify({ v: 1, connect: true, linkedUserId: A, snapshotFor: A, stats: { runs: 1 }, queue: [{ idem: "0legacykey0001", at: 1, type: "session", acct: A, payload: { durationMs: 11000 } }] }));
+  hub.links.add(A + "|hellvault");
+  const b = await boot(v, hub, d); await b.recovery; await b.client.syncNow(); await settle(80);
+  assert.equal(b.runRecords().old.state, "uncertain");
+  assert.equal(JSON.stringify(hub.server.sessions.map((s) => [s.idem, s.ms])), JSON.stringify([["0legacykey0001", 11000]]), "only the old queued session, once");
+  b.client.destroy();
+  const r = await restart(v, hub, d); await r.b.recovery; await r.b.client.syncNow(); await settle(60);
+  assert.equal(hub.server.sessions.length, 1);
+  assert.equal(r.b.runRecords().old.state, "uncertain");
+  r.b.client.destroy();
 });
 
 test("game hooks pass the stable run id", () => {

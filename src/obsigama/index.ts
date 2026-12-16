@@ -34,14 +34,20 @@ export type Outcome = "victory" | "defeat" | "abandoned";
 /**
  * OBSIGAMA's record of one HELLVAULT run, keyed by the run id the game stores in the save (`run.runId`).
  *   open      the run can still be played (saved or loaded)
- *   pending   write-ahead: the single session of this run is being handed to the SDK
- *   final     the SDK accepted the session (queued locally)
- *   uncertain found "pending" after a restart: the app stopped while finalizing. The SDK (0.2.0) cannot say whether
- *             it queued the session, so it is NOT sent again (never counted twice); see the SDK proposal in docs/.
+ *   pending   write-ahead: the run's final result (`payload`, immutable) is journaled and is being handed to the SDK
+ *             as operation `op`. After a restart it is handed over again with the same op id and the same payload;
+ *             the SDK (0.2.1) adds it at most once and the server dedups its keys.
+ *   final     the SDK confirmed the result on disk (obsigama-sync.json)
+ *   uncertain "pending" written by an earlier test build without a journaled payload (no reliable op id): it may or may
+ *             not have been queued, so it is never sent automatically (see docs/OBSIGAMA_RUN_ACCOUNTING_PROPOSAL.md).
  */
 interface RunEntry {
   mode: RunKind;
   state: "open" | "pending" | "final" | "uncertain";
+  /** the immutable final result, journaled before it is handed to the SDK (pending/final) */
+  payload?: FinalPayload;
+  /** why a pending result is not final yet ("sdk-save-failed", "conflict"); cleared when final */
+  error?: string;
   outcome?: Outcome;
   /** deterministic id of the finalization, for the proposed SDK operation ids: `hv:<runId>:final` */
   op?: string;
@@ -55,7 +61,28 @@ interface RunEntry {
   keptMs?: number;
   at: number;
 }
-interface RunLog { v: 2; runs: Record<string, RunEntry>; lastLinked: string | null }
+/** Everything the SDK operation needs, fixed when the run ends; a repeat never recomputes it from the game or the account. */
+export interface FinalPayload {
+  v: 1;
+  runId: string;
+  opId: string;
+  mode: RunKind;
+  outcome: Outcome;
+  durationMs: number;
+  /** owner: the account the SDK binds new results to at the end of the run (null = unassigned) */
+  acct: string | null;
+  /** client time of the result (ms) */
+  at: number;
+  stats: Record<string, number>;
+  scores: Record<string, number>;
+  /** active time of this run played under other contexts (not in this session), ms per context */
+  keep: Record<string, number>;
+}
+/**
+ * `kept`: active run time that is in no session, per context ("acct:<key>", "none", "unattributed"), ms. It is a durable
+ * local record (never pruned with the run entries), never sent to another account and not shown as profile statistics.
+ */
+interface RunLog { v: 2; runs: Record<string, RunEntry>; lastLinked: string | null; kept: Record<string, number> }
 const MODES: RunKind[] = ["story", "linear", "arena"];
 const MAX_FINAL_ENTRIES = 50;
 const LINKED_STATES = new Set<SyncStatus["state"]>(["synced", "pending", "syncing", "error"]);
@@ -69,6 +96,19 @@ const modeOf = (mode: unknown, saved?: SavedRun | null): RunKind => {
   return MODES.includes(m as RunKind) ? (m as RunKind) : "story";
 };
 
+/** SDK operation id of a run's final result (1-48 chars [A-Za-z0-9:_.-]); unusual ids from edited saves are hashed. */
+export function opIdFor(runId: string): string {
+  if (/^[A-Za-z0-9_.-]{1,36}$/.test(runId)) return `hv:${runId}:final`;
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  for (let i = 0; i < runId.length; i++) { h1 = Math.imul(h1 ^ runId.charCodeAt(i), 16777619); h2 = Math.imul(h2 ^ runId.charCodeAt(i), 2246822519); }
+  return `hv:h${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}:final`;
+}
+function validPayload(p: unknown, runId: string): p is FinalPayload {
+  const x = p as FinalPayload | undefined;
+  return !!x && x.v === 1 && x.runId === runId && typeof x.opId === "string" && Number.isFinite(x.durationMs) && Number.isFinite(x.at) &&
+    (x.acct === null || typeof x.acct === "string") && !!x.stats && typeof x.stats === "object" && !!x.scores && typeof x.scores === "object";
+}
+
 export class HellvaultObsigama {
   client!: SClient;
   /** progress.stats at the moment of the last report; deltas are computed against it */
@@ -78,7 +118,9 @@ export class HellvaultObsigama {
   private plugin: Plugin | null = null;
   private data: HellvaultData | null = null;
   private runStore: SdkStorage | null = null;
-  private log: RunLog = { v: 2, runs: {}, lastLinked: null };
+  private log: RunLog = { v: 2, runs: {}, lastLinked: null, kept: {} };
+  /** recovery of pending results found at start-up (for tests and diagnostics) */
+  recovery: Promise<void> = Promise.resolve();
   /** run id of the run loaded in the open view (null in the start menu after a restart) */
   private currentRun: string | null = null;
   /** sync context new events are bound to right now */
@@ -96,6 +138,9 @@ export class HellvaultObsigama {
     me.data = data;
     me.client = await SClient.create({ plugin, manifest });
     await me.loadRunLog(plugin, opts.storage);
+    // Results journaled before a crash are handed to the SDK again first (same op id, same payload), so their local
+    // stats are applied before the backfill below compares totals.
+    me.recovery = me.recoverPending();
     me.client.importTotals(HellvaultObsigama.totals(data)); // idempotent backfill of earlier progress
     me.rebase(data);
     me.ctx = me.contextNow();
@@ -233,10 +278,13 @@ export class HellvaultObsigama {
         const runs: Record<string, RunEntry> = {};
         for (const [id, e] of Object.entries(raw.runs)) {
           if (!e || typeof e !== "object" || !MODES.includes(e.mode)) continue;
-          const state = e.state === "pending" ? "uncertain" : (["open", "final", "uncertain"].includes(e.state) ? e.state : "open");
+          const recoverable = e.state === "pending" && validPayload(e.payload, id);
+          const state = e.state === "pending" ? (recoverable ? "pending" : "uncertain") : (["open", "final", "uncertain"].includes(e.state) ? e.state : "open");
           runs[id] = { ...e, state, ms: e.ms && typeof e.ms === "object" ? { ...e.ms } : {} };
         }
-        this.log = { v: 2, runs, lastLinked: typeof raw.lastLinked === "string" ? raw.lastLinked : null };
+        const kept: Record<string, number> = {};
+        if (raw.kept && typeof raw.kept === "object") for (const [k, v] of Object.entries(raw.kept)) if (Number.isFinite(v) && (v as number) > 0) kept[k] = v as number;
+        this.log = { v: 2, runs, lastLinked: typeof raw.lastLinked === "string" ? raw.lastLinked : null, kept };
         if (Object.values(runs).some((e) => e.state === "uncertain")) this.saveRunLog();
       }
       // v1 (an unreleased draft keyed by mode) and missing files start empty: saved runs are picked up by run id.
@@ -296,12 +344,13 @@ export class HellvaultObsigama {
   }
 
   /**
-   * The single session of a run. Write-ahead protocol:
-   *   1. the record is saved as "pending" (if that write fails: nothing is sent, the step is retried later);
-   *   2. the SDK queues the session (crash-safe in obsigama-sync.json);
+   * The single session of a run. Write-ahead protocol (SDK 0.2.1 operations):
+   *   1. the complete result (payload) is fixed and the record is saved as "pending" with it (if that write fails:
+   *      nothing is sent, the run stays open and the step is retried later);
+   *   2. the SDK applies it as operation `hv:<runId>:final` and confirms the write of obsigama-sync.json;
    *   3. the record is saved as "final".
-   * A restart between 1 and 3 leaves "uncertain": not sent again, so a run is never counted twice.
-   * Only the time played in the current sync context goes into the session; time of other contexts stays local.
+   * A restart between 1 and 3 repeats step 2 with the journaled payload: never lost, never counted twice.
+   * Only the time played in the current sync context goes into the session; time of other contexts stays local (`kept`).
    */
   private async finalize(runId: string, mode: RunKind, outcome: Outcome, totalMs: number, extra: { stats?: Record<string, number>; scores?: Record<string, number> }, d: HellvaultData | null): Promise<boolean> {
     const e = this.entry(runId, mode);
@@ -313,26 +362,77 @@ export class HellvaultObsigama {
     // was ever recorded (a save from an earlier version), its owner is unknown: that time stays local.
     const unseen = Math.max(0, totalMs - known);
     const durationMs = Math.round(Math.min(totalMs > 0 ? totalMs : Infinity, own + (e.ctx === ctx ? unseen : 0)));
+    const keptMs = Math.max(0, Math.round(Math.max(known, totalMs) - durationMs));
+    const keep: Record<string, number> = {};
+    for (const [c, ms] of Object.entries(e.ms)) if (c !== ctx && ms > 0) keep[c] = Math.round(ms);
+    const rest = keptMs - Object.values(keep).reduce((a, b) => a + b, 0);
+    if (rest > 0) keep.unattributed = rest;
+    const baseBefore = { ...this.base };
+    const stats: Record<string, number> = { ...(d ? this.collect(d) : {}), ...(extra.stats ?? {}) };
+    const payload: FinalPayload = {
+      v: 1, runId, opId: opIdFor(runId), mode, outcome, durationMs,
+      acct: this.client.accountForNewEvents(), at: Date.now(), stats, scores: { ...(extra.scores ?? {}) }, keep,
+    };
     e.state = "pending";
     e.outcome = outcome;
-    e.op = `hv:${runId}:final`;
+    e.op = payload.opId;
+    e.payload = payload;
     e.durationMs = durationMs;
-    e.keptMs = Math.max(0, Math.round(Math.max(known, totalMs) - durationMs));
+    e.keptMs = keptMs;
     e.at = Date.now();
     try {
       await this.saveRunLog();
     } catch {
-      e.state = "open"; // not finalized: the session is not lost and not sent without a durable record
+      // not finalized: the session is not lost and not sent without a durable record
+      e.state = "open";
+      delete e.payload; delete e.op; delete e.outcome; delete e.durationMs; delete e.keptMs;
+      this.base = baseBefore;
       this.retry.push(() => this.finalize(runId, mode, outcome, totalMs, extra, d).then(() => undefined));
-      try { new Notice("HELLVAULT: не удалось сохранить запись забега для OBSIGAMA. Забег будет отправлен после следующего успешного сохранения.", 8000); } catch { /* no UI in tests */ }
+      this.notice("HELLVAULT: не удалось сохранить запись забега для OBSIGAMA. Забег будет отправлен после следующего успешного сохранения.");
       return false;
     }
-    const stats: Record<string, number> = { ...(d ? this.collect(d) : {}), ...(extra.stats ?? {}) };
-    await this.client.endRun({ durationMs, stats, scores: extra.scores ?? {} });
-    e.state = "final";
-    e.at = Date.now();
-    await this.saveRunLog().catch(() => {}); // stays "pending" on disk -> "uncertain" after a restart, never resent
-    return true;
+    return this.complete(runId);
+  }
+
+  /** Hands a journaled result to the SDK (first time or after a restart) and marks it final once the SDK saved it. */
+  private async complete(runId: string): Promise<boolean> {
+    const e = this.log.runs[runId];
+    const p = e?.payload;
+    if (!e || e.state !== "pending" || !p) return false;
+    const r = await this.client.endRun({ opId: p.opId, at: p.at, acct: p.acct, durationMs: p.durationMs, stats: p.stats, scores: p.scores });
+    if (e.state !== "pending") return false; // completed meanwhile by a concurrent call
+    if (r.saved) {
+      e.state = "final";
+      delete e.error;
+      e.at = Date.now();
+      for (const [c, ms] of Object.entries(p.keep ?? {})) this.log.kept[c] = (this.log.kept[c] || 0) + ms;
+      await this.saveRunLog().catch(() => {}); // still "pending" on disk if this fails: the repeat is a duplicate
+      return true;
+    }
+    e.error = r.conflict ? "conflict" : "sdk-save-failed";
+    this.lastRunLogError = r.conflict ? `run ${runId}: the SDK already has a different result for ${p.opId}` : "obsigama-sync.json could not be written";
+    console.warn("[HELLVAULT] OBSIGAMA run result not saved yet:", this.lastRunLogError);
+    this.saveRunLog().catch(() => {});
+    if (!r.conflict) {
+      this.retry.push(() => this.complete(runId).then(() => undefined));
+      this.notice("HELLVAULT: не удалось сохранить результат забега для OBSIGAMA. Попытка будет повторена, забег не потеряется и не будет засчитан дважды.");
+    }
+    return false;
+  }
+
+  /** Start-up: pending results journaled before a crash are handed to the SDK again with the same op id and payload. */
+  recoverPending(): Promise<void> {
+    const ids = Object.entries(this.log.runs).filter(([, e]) => e.state === "pending" && e.payload).map(([id]) => id);
+    return Promise.all(ids.map((id) => this.complete(id).catch((err) => { console.warn("[HELLVAULT] OBSIGAMA recovery", err); return false; }))).then(() => undefined);
+  }
+
+  /** Active run time that is in no session, per context (local only; not profile statistics). */
+  keptLocalTime(): Record<string, number> {
+    return { ...this.log.kept };
+  }
+
+  private notice(text: string): void {
+    try { new Notice(text, 8000); } catch { /* no UI in tests */ }
   }
 
   private async runRetries(): Promise<void> {

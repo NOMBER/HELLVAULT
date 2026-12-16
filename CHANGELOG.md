@@ -1,19 +1,21 @@
 # Changelog
 
-## Unreleased: HELLVAULT run sessions (draft, on top of OBSIGAMA SDK 0.2.0)
+## Unreleased: HELLVAULT run sessions (draft, on top of OBSIGAMA SDK 0.2.1)
 
 - A run now gets exactly one OBSIGAMA session when it really ends:
   - **Victory**: story win (first time) or linear path win.
   - **Defeat**: death on the endless arena.
   - **Abandoned**: the saved unfinished run is discarded with "Start over".
-- The session duration is the run's own clock, which counts only active play (no menus, pause, closed app) and survives closing and reopening the game.
+- The session duration is the run's active play time (no menus, pause, closed app) played under the account that finishes the run; it survives closing and reopening the game.
 - Leaving a run (menu, closing the tab, closing or crashing Obsidian) does not end it: the run stays saved and can be continued. Continuing a saved run does not create a new run or session. Its time reaches the profile in the session sent when the run ends or is discarded.
 - Every run gets a persistent **run id** when it starts. It is stored in the save, survives closing and continuing the game, and is never reused. Two different runs with identical time and kills are counted as two runs (the earlier value-based deduplication is removed). Saved runs from earlier versions get a run id on first start (additive save change; nothing is deleted).
-- OBSIGAMA keeps a record of runs by run id in `obsigama-runs.json` (with a `.bak` copy) in the plugin folder. Before a session is handed to the SDK the run is marked as "finalizing" on disk; afterwards as "final". A run is never finalized twice, also after a crash or restart. If the run record cannot be written, nothing is sent, the error is shown and kept, and the next attempt retries.
-- **Accounts:** active time is counted separately for each account (and for "no account"). A session carries only the time played under the account that finishes the run. Time played under another account, or before the run was assigned, is kept on this device and is never moved to another account automatically. Results without an account still need "Add to @user" or the consent dialog.
+- OBSIGAMA keeps a journal of runs by run id in `obsigama-runs.json` (with a `.bak` copy) in the plugin folder. When a run ends, its complete result (run id, operation id `hv:<runId>:final`, outcome, duration, account or "unassigned", time, stat deltas, scores) is written to the journal first, then handed to the SDK as one operation, and the run is marked final only after the SDK confirmed it on disk.
+- **Crash recovery:** if Obsidian closes or a write fails in between, the journaled result is handed over again at the next start (or the next retry) with the same operation id and the same data. It is never recomputed from the current game state or the current account. The SDK adds it at most once and the server receives the same keys, so the run is counted exactly once. If the journal itself cannot be written, nothing is sent, the error is shown and kept, and the step is retried.
+- Runs marked "uncertain" by earlier test builds (no journaled result) are never sent automatically, because it cannot be known whether their session was already accepted; their time stays in the local journal.
+- **Accounts:** active time is counted separately for each account (and for "no account"). A session carries only the time played under the account that finishes the run. Time played under another account, or before the run was assigned, is never moved to another account; it is kept per account in a durable local record (`kept` in the journal, not removed when old run entries are pruned) for a future server-side time account. It is not shown as synced profile statistics. Results without an account still need "Add to @user" or the consent dialog.
 - Limitation: the current SDK and server session format has no outcome field, so the profile counts victory, defeat and abandoned sessions equally as runs. Telling them apart on the server needs a small protocol and schema extension (not done here; production stays unchanged).
 - Runs and play time lost earlier by SDK 0.1.x are not restored.
-- Known limits of SDK 0.2.0 (fixing them needs a shared SDK change, proposed separately): the SDK does not report a failed write of its sync file, and its event keys are random. In the rare case Obsidian closes exactly between "finalizing" and the SDK write, that run's session is not sent (never sent twice); a run whose SDK write cannot be confirmed is marked "uncertain" and is not resent.
+- Limits: the server deduplicates keys in `ingest_log`. Schema v7 deletes none, but allows pruning after 30 days and a retention job is planned, so a result repeated after that retention (only possible after local data loss) could count twice. Losing both copies of the journal and of `obsigama-sync.json` loses unsent results.
 ## Unreleased: OBSIGAMA SDK 0.2.1 (draft)
 
 - Update the vendored OBSIGAMA SDK from 0.2.0 to 0.2.1, copied byte-for-byte from NOMBER/ObsiGama `packages/sdk` at commit `aa2bad34f82f86f738bb1d7e786725f548a6f0d9` (branch `stage-1-reliability-security`). SDK 0.2.1 is not published as a stable release.

@@ -29,7 +29,8 @@ var HELLVAULT_OBSIGAMA = (() => {
   // src/obsigama/index.ts
   var index_exports = {};
   __export(index_exports, {
-    HellvaultObsigama: () => HellvaultObsigama
+    HellvaultObsigama: () => HellvaultObsigama,
+    opIdFor: () => opIdFor
   });
   var import_obsidian = __require("obsidian");
 
@@ -1738,6 +1739,19 @@ var HELLVAULT_OBSIGAMA = (() => {
     const m = saved && saved.mode || mode;
     return MODES.includes(m) ? m : "story";
   };
+  function opIdFor(runId) {
+    if (/^[A-Za-z0-9_.-]{1,36}$/.test(runId)) return `hv:${runId}:final`;
+    let h1 = 2166136261, h2 = 16777619;
+    for (let i = 0; i < runId.length; i++) {
+      h1 = Math.imul(h1 ^ runId.charCodeAt(i), 16777619);
+      h2 = Math.imul(h2 ^ runId.charCodeAt(i), 2246822519);
+    }
+    return `hv:h${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}:final`;
+  }
+  function validPayload(p, runId) {
+    const x = p;
+    return !!x && x.v === 1 && x.runId === runId && typeof x.opId === "string" && Number.isFinite(x.durationMs) && Number.isFinite(x.at) && (x.acct === null || typeof x.acct === "string") && !!x.stats && typeof x.stats === "object" && !!x.scores && typeof x.scores === "object";
+  }
   var HellvaultObsigama = class _HellvaultObsigama {
     constructor() {
       __publicField(this, "client");
@@ -1748,7 +1762,9 @@ var HELLVAULT_OBSIGAMA = (() => {
       __publicField(this, "plugin", null);
       __publicField(this, "data", null);
       __publicField(this, "runStore", null);
-      __publicField(this, "log", { v: 2, runs: {}, lastLinked: null });
+      __publicField(this, "log", { v: 2, runs: {}, lastLinked: null, kept: {} });
+      /** recovery of pending results found at start-up (for tests and diagnostics) */
+      __publicField(this, "recovery", Promise.resolve());
       /** run id of the run loaded in the open view (null in the start menu after a restart) */
       __publicField(this, "currentRun", null);
       /** sync context new events are bound to right now */
@@ -1766,6 +1782,7 @@ var HELLVAULT_OBSIGAMA = (() => {
       me.data = data;
       me.client = await SClient.create({ plugin, manifest });
       await me.loadRunLog(plugin, opts.storage);
+      me.recovery = me.recoverPending();
       me.client.importTotals(_HellvaultObsigama.totals(data));
       me.rebase(data);
       me.ctx = me.contextNow();
@@ -1902,10 +1919,15 @@ var HELLVAULT_OBSIGAMA = (() => {
           const runs2 = {};
           for (const [id, e] of Object.entries(raw.runs)) {
             if (!e || typeof e !== "object" || !MODES.includes(e.mode)) continue;
-            const state = e.state === "pending" ? "uncertain" : ["open", "final", "uncertain"].includes(e.state) ? e.state : "open";
+            const recoverable = e.state === "pending" && validPayload(e.payload, id);
+            const state = e.state === "pending" ? recoverable ? "pending" : "uncertain" : ["open", "final", "uncertain"].includes(e.state) ? e.state : "open";
             runs2[id] = { ...e, state, ms: e.ms && typeof e.ms === "object" ? { ...e.ms } : {} };
           }
-          this.log = { v: 2, runs: runs2, lastLinked: typeof raw.lastLinked === "string" ? raw.lastLinked : null };
+          const kept = {};
+          if (raw.kept && typeof raw.kept === "object") {
+            for (const [k, v] of Object.entries(raw.kept)) if (Number.isFinite(v) && v > 0) kept[k] = v;
+          }
+          this.log = { v: 2, runs: runs2, lastLinked: typeof raw.lastLinked === "string" ? raw.lastLinked : null, kept };
           if (Object.values(runs2).some((e) => e.state === "uncertain")) this.saveRunLog();
         }
       } catch (e) {
@@ -1967,12 +1989,13 @@ var HELLVAULT_OBSIGAMA = (() => {
       }
     }
     /**
-     * The single session of a run. Write-ahead protocol:
-     *   1. the record is saved as "pending" (if that write fails: nothing is sent, the step is retried later);
-     *   2. the SDK queues the session (crash-safe in obsigama-sync.json);
+     * The single session of a run. Write-ahead protocol (SDK 0.2.1 operations):
+     *   1. the complete result (payload) is fixed and the record is saved as "pending" with it (if that write fails:
+     *      nothing is sent, the run stays open and the step is retried later);
+     *   2. the SDK applies it as operation `hv:<runId>:final` and confirms the write of obsigama-sync.json;
      *   3. the record is saved as "final".
-     * A restart between 1 and 3 leaves "uncertain": not sent again, so a run is never counted twice.
-     * Only the time played in the current sync context goes into the session; time of other contexts stays local.
+     * A restart between 1 and 3 repeats step 2 with the journaled payload: never lost, never counted twice.
+     * Only the time played in the current sync context goes into the session; time of other contexts stays local (`kept`).
      */
     async finalize(runId, mode, outcome, totalMs, extra, d) {
       const e = this.entry(runId, mode);
@@ -1982,30 +2005,93 @@ var HELLVAULT_OBSIGAMA = (() => {
       const own = e.ms[ctx] || 0;
       const unseen = Math.max(0, totalMs - known);
       const durationMs = Math.round(Math.min(totalMs > 0 ? totalMs : Infinity, own + (e.ctx === ctx ? unseen : 0)));
+      const keptMs = Math.max(0, Math.round(Math.max(known, totalMs) - durationMs));
+      const keep = {};
+      for (const [c, ms] of Object.entries(e.ms)) if (c !== ctx && ms > 0) keep[c] = Math.round(ms);
+      const rest = keptMs - Object.values(keep).reduce((a, b) => a + b, 0);
+      if (rest > 0) keep.unattributed = rest;
+      const baseBefore = { ...this.base };
+      const stats = { ...d ? this.collect(d) : {}, ...extra.stats ?? {} };
+      const payload = {
+        v: 1,
+        runId,
+        opId: opIdFor(runId),
+        mode,
+        outcome,
+        durationMs,
+        acct: this.client.accountForNewEvents(),
+        at: Date.now(),
+        stats,
+        scores: { ...extra.scores ?? {} },
+        keep
+      };
       e.state = "pending";
       e.outcome = outcome;
-      e.op = `hv:${runId}:final`;
+      e.op = payload.opId;
+      e.payload = payload;
       e.durationMs = durationMs;
-      e.keptMs = Math.max(0, Math.round(Math.max(known, totalMs) - durationMs));
+      e.keptMs = keptMs;
       e.at = Date.now();
       try {
         await this.saveRunLog();
       } catch {
         e.state = "open";
+        delete e.payload;
+        delete e.op;
+        delete e.outcome;
+        delete e.durationMs;
+        delete e.keptMs;
+        this.base = baseBefore;
         this.retry.push(() => this.finalize(runId, mode, outcome, totalMs, extra, d).then(() => void 0));
-        try {
-          new import_obsidian.Notice("HELLVAULT: \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0437\u0430\u043F\u0438\u0441\u044C \u0437\u0430\u0431\u0435\u0433\u0430 \u0434\u043B\u044F OBSIGAMA. \u0417\u0430\u0431\u0435\u0433 \u0431\u0443\u0434\u0435\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D \u043F\u043E\u0441\u043B\u0435 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0433\u043E \u0443\u0441\u043F\u0435\u0448\u043D\u043E\u0433\u043E \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F.", 8e3);
-        } catch {
-        }
+        this.notice("HELLVAULT: \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0437\u0430\u043F\u0438\u0441\u044C \u0437\u0430\u0431\u0435\u0433\u0430 \u0434\u043B\u044F OBSIGAMA. \u0417\u0430\u0431\u0435\u0433 \u0431\u0443\u0434\u0435\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D \u043F\u043E\u0441\u043B\u0435 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0433\u043E \u0443\u0441\u043F\u0435\u0448\u043D\u043E\u0433\u043E \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F.");
         return false;
       }
-      const stats = { ...d ? this.collect(d) : {}, ...extra.stats ?? {} };
-      await this.client.endRun({ durationMs, stats, scores: extra.scores ?? {} });
-      e.state = "final";
-      e.at = Date.now();
-      await this.saveRunLog().catch(() => {
+      return this.complete(runId);
+    }
+    /** Hands a journaled result to the SDK (first time or after a restart) and marks it final once the SDK saved it. */
+    async complete(runId) {
+      const e = this.log.runs[runId];
+      const p = e?.payload;
+      if (!e || e.state !== "pending" || !p) return false;
+      const r = await this.client.endRun({ opId: p.opId, at: p.at, acct: p.acct, durationMs: p.durationMs, stats: p.stats, scores: p.scores });
+      if (e.state !== "pending") return false;
+      if (r.saved) {
+        e.state = "final";
+        delete e.error;
+        e.at = Date.now();
+        for (const [c, ms] of Object.entries(p.keep ?? {})) this.log.kept[c] = (this.log.kept[c] || 0) + ms;
+        await this.saveRunLog().catch(() => {
+        });
+        return true;
+      }
+      e.error = r.conflict ? "conflict" : "sdk-save-failed";
+      this.lastRunLogError = r.conflict ? `run ${runId}: the SDK already has a different result for ${p.opId}` : "obsigama-sync.json could not be written";
+      console.warn("[HELLVAULT] OBSIGAMA run result not saved yet:", this.lastRunLogError);
+      this.saveRunLog().catch(() => {
       });
-      return true;
+      if (!r.conflict) {
+        this.retry.push(() => this.complete(runId).then(() => void 0));
+        this.notice("HELLVAULT: \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0440\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442 \u0437\u0430\u0431\u0435\u0433\u0430 \u0434\u043B\u044F OBSIGAMA. \u041F\u043E\u043F\u044B\u0442\u043A\u0430 \u0431\u0443\u0434\u0435\u0442 \u043F\u043E\u0432\u0442\u043E\u0440\u0435\u043D\u0430, \u0437\u0430\u0431\u0435\u0433 \u043D\u0435 \u043F\u043E\u0442\u0435\u0440\u044F\u0435\u0442\u0441\u044F \u0438 \u043D\u0435 \u0431\u0443\u0434\u0435\u0442 \u0437\u0430\u0441\u0447\u0438\u0442\u0430\u043D \u0434\u0432\u0430\u0436\u0434\u044B.");
+      }
+      return false;
+    }
+    /** Start-up: pending results journaled before a crash are handed to the SDK again with the same op id and payload. */
+    recoverPending() {
+      const ids = Object.entries(this.log.runs).filter(([, e]) => e.state === "pending" && e.payload).map(([id]) => id);
+      return Promise.all(ids.map((id) => this.complete(id).catch((err) => {
+        console.warn("[HELLVAULT] OBSIGAMA recovery", err);
+        return false;
+      }))).then(() => void 0);
+    }
+    /** Active run time that is in no session, per context (local only; not profile statistics). */
+    keptLocalTime() {
+      return { ...this.log.kept };
+    }
+    notice(text) {
+      try {
+        new import_obsidian.Notice(text, 8e3);
+      } catch {
+      }
     }
     async runRetries() {
       const tasks = this.retry.splice(0);
