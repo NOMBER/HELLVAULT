@@ -29,7 +29,8 @@ var HELLVAULT_OBSIGAMA = (() => {
   // src/obsigama/index.ts
   var index_exports = {};
   __export(index_exports, {
-    HellvaultObsigama: () => HellvaultObsigama
+    HellvaultObsigama: () => HellvaultObsigama,
+    opIdFor: () => opIdFor
   });
   var import_obsidian = __require("obsidian");
 
@@ -1727,8 +1728,30 @@ var HELLVAULT_OBSIGAMA = (() => {
   var DEFS = manifest.stats;
   var SUM = DEFS.filter((s) => (s.agg === "sum" || s.agg === "count") && !["runs", "playtime_ms", "arena_runs"].includes(s.id)).map((s) => s.id);
   var MAXS = DEFS.filter((s) => s.agg === "max" && !["lore_pages", "best_arena_wave"].includes(s.id)).map((s) => ({ id: s.id, max: s.max ?? Infinity }));
+  var MODES = ["story", "linear", "arena"];
+  var MAX_FINAL_ENTRIES = 50;
+  var LINKED_STATES = /* @__PURE__ */ new Set(["synced", "pending", "syncing", "error"]);
+  var OFFLINE_STATES = /* @__PURE__ */ new Set(["platform-disabled", "not-configured", "no-platform"]);
   var pages = (d) => d.progress.lore.filter((l) => l.startsWith("d")).length;
   var bestWave = (d) => d.records.reduce((m, r) => Math.max(m, r.wave || 0), 0);
+  var msOf = (seconds) => Number.isFinite(seconds) ? Math.max(0, Math.min(Math.round(seconds * 1e3), 864e5)) : 0;
+  var modeOf = (mode, saved) => {
+    const m = saved && saved.mode || mode;
+    return MODES.includes(m) ? m : "story";
+  };
+  function opIdFor(runId) {
+    if (/^[A-Za-z0-9_.-]{1,36}$/.test(runId)) return `hv:${runId}:final`;
+    let h1 = 2166136261, h2 = 16777619;
+    for (let i = 0; i < runId.length; i++) {
+      h1 = Math.imul(h1 ^ runId.charCodeAt(i), 16777619);
+      h2 = Math.imul(h2 ^ runId.charCodeAt(i), 2246822519);
+    }
+    return `hv:h${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}:final`;
+  }
+  function validPayload(p, runId) {
+    const x = p;
+    return !!x && x.v === 1 && x.runId === runId && typeof x.opId === "string" && Number.isFinite(x.durationMs) && Number.isFinite(x.at) && (x.acct === null || typeof x.acct === "string") && !!x.stats && typeof x.stats === "object" && !!x.scores && typeof x.scores === "object";
+  }
   var HellvaultObsigama = class _HellvaultObsigama {
     constructor() {
       __publicField(this, "client");
@@ -1736,13 +1759,34 @@ var HELLVAULT_OBSIGAMA = (() => {
       __publicField(this, "base", {});
       /** Active simulation time not yet reported to the SDK, in milliseconds. */
       __publicField(this, "activeMs", 0);
+      __publicField(this, "plugin", null);
+      __publicField(this, "data", null);
+      __publicField(this, "runStore", null);
+      __publicField(this, "log", { v: 2, runs: {}, lastLinked: null, kept: {} });
+      /** recovery of pending results found at start-up (for tests and diagnostics) */
+      __publicField(this, "recovery", Promise.resolve());
+      /** run id of the run loaded in the open view (null in the start menu after a restart) */
+      __publicField(this, "currentRun", null);
+      /** sync context new events are bound to right now */
+      __publicField(this, "ctx", "none");
+      __publicField(this, "logWrites", Promise.resolve());
+      /** finalizations whose write-ahead record could not be saved: retried, never reported as done */
+      __publicField(this, "retry", []);
+      /** last error of the run record file; shown in the console and as a notice, never hidden */
+      __publicField(this, "lastRunLogError", null);
     }
     /** VaultShardsPlugin.onload(), right after `this.data = mergeData(...)`. Never throws. */
-    static async init(plugin, data) {
+    static async init(plugin, data, opts = {}) {
       const me = new _HellvaultObsigama();
+      me.plugin = plugin;
+      me.data = data;
       me.client = await SClient.create({ plugin, manifest });
+      await me.loadRunLog(plugin, opts.storage);
+      me.recovery = me.recoverPending();
       me.client.importTotals(_HellvaultObsigama.totals(data));
       me.rebase(data);
+      me.ctx = me.contextNow();
+      me.client.on("status", () => me.onStatus());
       me.client.on("badge", (b) => new import_obsidian.Notice(`\u0417\u043D\u0430\u0447\u043E\u043A OBSIGAMA: ${b.name}`, 6e3));
       return me;
     }
@@ -1758,13 +1802,24 @@ var HELLVAULT_OBSIGAMA = (() => {
       if (s.best_time >= 60) best.fastest_win_s = s.best_time;
       return { stats, best, achievements: d.progress.achievements };
     }
+    /** "Reset all progress" deletes the saved runs: they are dropped without a session. */
+    resetRuns() {
+      for (const e of Object.values(this.log.runs)) if (e.state === "open") {
+        e.state = "final";
+        e.at = Date.now();
+      }
+      this.currentRun = null;
+      this.saveRunLog();
+    }
     /** After "reset all progress" in the settings tab: start counting from the new (empty) data. */
     rebase(d) {
       this.flushActiveTime();
+      this.data = d;
       this.base = { ...d.progress.stats };
       this.activeMs = 0;
     }
     collect(d) {
+      this.data = d;
       const s = d.progress.stats;
       const out = { lore_pages: pages(d), best_arena_wave: bestWave(d) };
       for (const id of SUM) {
@@ -1775,9 +1830,63 @@ var HELLVAULT_OBSIGAMA = (() => {
       this.base = { ...s };
       return out;
     }
+    // ---------- Sync context: which account new events are bound to ----------
+    platform() {
+      try {
+        const app = this.plugin?.app;
+        const api = app?.plugins?.getPlugin?.(PLATFORM_PLUGIN_ID)?.api;
+        return api && api.protocol === PROTOCOL_VERSION ? api : null;
+      } catch {
+        return null;
+      }
+    }
+    /**
+     * Mirrors how the SDK binds new events: to the linked account while it is signed in (or while OBSIGAMA is
+     * offline), otherwise to no account ("none": unassigned, the player decides later).
+     */
+    contextNow() {
+      let st;
+      try {
+        st = this.client.getStatus().state;
+      } catch {
+        return "none";
+      }
+      if (LINKED_STATES.has(st)) {
+        let key = null;
+        try {
+          const ps = this.platform()?.getStatus();
+          key = ps ? ps.accountKey ?? ps.userId ?? null : null;
+        } catch {
+          key = null;
+        }
+        if (!key) return this.log.lastLinked ? "acct:" + this.log.lastLinked : "none";
+        if (this.log.lastLinked !== key) {
+          this.log.lastLinked = key;
+          this.saveRunLog();
+        }
+        return "acct:" + key;
+      }
+      if (OFFLINE_STATES.has(st) && this.log.lastLinked) return "acct:" + this.log.lastLinked;
+      return "none";
+    }
+    /** The account or sign-in changed: what was played before belongs to the previous context and is not moved. */
+    onStatus() {
+      const next = this.contextNow();
+      if (next === this.ctx) return;
+      this.activeMs = 0;
+      if (this.data) this.base = { ...this.data.progress.stats };
+      this.ctx = next;
+      if (this.currentRun && this.log.runs[this.currentRun]) this.log.runs[this.currentRun].ctx = next;
+    }
     /** Called only while the game is actively updating a run, never in menus or on pause. */
     recordActiveTime(seconds) {
-      if (Number.isFinite(seconds) && seconds > 0) this.activeMs += seconds * 1e3;
+      if (!Number.isFinite(seconds) || seconds <= 0) return;
+      this.activeMs += seconds * 1e3;
+      const e = this.currentRun ? this.log.runs[this.currentRun] : void 0;
+      if (e && e.state === "open") {
+        e.ms[this.ctx] = (e.ms[this.ctx] || 0) + seconds * 1e3;
+        e.ctx = this.ctx;
+      }
     }
     takeActiveTime() {
       const wholeMs = Math.floor(this.activeMs);
@@ -1793,6 +1902,201 @@ var HELLVAULT_OBSIGAMA = (() => {
         this.client.reportStat("playtime_ms", part);
         remaining -= part;
       }
+      if (this.currentRun) this.saveRunLog();
+    }
+    /** ShardsView.onClose(): progress made in an unfinished run is queued (no network, not counted as a run). */
+    flushPartial(d) {
+      this.flushActiveTime();
+      for (const [id, v] of Object.entries(this.collect(d))) this.client.reportStat(id, v);
+      void this.runRetries();
+    }
+    // ---------- Run records ----------
+    async loadRunLog(plugin, storage) {
+      try {
+        this.runStore = storage ?? pluginFileStorage(plugin, "obsigama-runs.json");
+        const raw = await this.runStore.load();
+        if (raw && raw.v === 2 && raw.runs && typeof raw.runs === "object") {
+          const runs2 = {};
+          for (const [id, e] of Object.entries(raw.runs)) {
+            if (!e || typeof e !== "object" || !MODES.includes(e.mode)) continue;
+            const recoverable = e.state === "pending" && validPayload(e.payload, id);
+            const state = e.state === "pending" ? recoverable ? "pending" : "uncertain" : ["open", "final", "uncertain"].includes(e.state) ? e.state : "open";
+            runs2[id] = { ...e, state, ms: e.ms && typeof e.ms === "object" ? { ...e.ms } : {} };
+          }
+          const kept = {};
+          if (raw.kept && typeof raw.kept === "object") {
+            for (const [k, v] of Object.entries(raw.kept)) if (Number.isFinite(v) && v > 0) kept[k] = v;
+          }
+          this.log = { v: 2, runs: runs2, lastLinked: typeof raw.lastLinked === "string" ? raw.lastLinked : null, kept };
+          if (Object.values(runs2).some((e) => e.state === "uncertain")) this.saveRunLog();
+        }
+      } catch (e) {
+        this.reportRunLogError(e);
+      }
+    }
+    reportRunLogError(e) {
+      this.lastRunLogError = String(e?.message ?? e);
+      console.warn("[HELLVAULT] OBSIGAMA run record", e);
+    }
+    prune() {
+      const finals = Object.entries(this.log.runs).filter(([, e]) => e.state === "final").sort((a, b) => a[1].at - b[1].at);
+      for (const [id] of finals.slice(0, Math.max(0, finals.length - MAX_FINAL_ENTRIES))) delete this.log.runs[id];
+    }
+    /** Queue a save of the run records; resolves when written, rejects on a write error (never reported as success). */
+    saveRunLog() {
+      const store = this.runStore;
+      if (!store) return Promise.reject(new Error("no run record storage"));
+      this.prune();
+      const copy = JSON.parse(JSON.stringify(this.log));
+      const write = this.logWrites.then(() => store.save(copy));
+      this.logWrites = write.then(() => {
+        this.lastRunLogError = null;
+      }, (e) => this.reportRunLogError(e));
+      return write;
+    }
+    entry(runId, mode) {
+      let e = this.log.runs[runId];
+      if (!e) {
+        e = { mode, state: "open", ms: {}, at: Date.now() };
+        this.log.runs[runId] = e;
+      }
+      return e;
+    }
+    /**
+     * A view loaded a run of `mode` (`runId` is the run's stable id; `saved` the continued save or null for a new run).
+     * `startup`: Obsidian restored the view and only the start menu shows. Loading or continuing never creates a session.
+     */
+    viewRun(mode, saved, startup, runId) {
+      try {
+        if (startup) {
+          this.currentRun = null;
+          return;
+        }
+        const id = runId || saved?.runId;
+        if (!id) {
+          this.currentRun = null;
+          return;
+        }
+        const m = modeOf(mode, saved);
+        const e = this.entry(id, m);
+        if (saved && (m === "arena" ? saved.ended : saved.won) && e.state === "open") e.state = "final";
+        e.at = Date.now();
+        this.currentRun = id;
+        this.saveRunLog().catch(() => {
+        });
+      } catch (e) {
+        console.warn("[HELLVAULT] OBSIGAMA run view", e);
+      }
+    }
+    /**
+     * The single session of a run. Write-ahead protocol (SDK 0.2.1 operations):
+     *   1. the complete result (payload) is fixed and the record is saved as "pending" with it (if that write fails:
+     *      nothing is sent, the run stays open and the step is retried later);
+     *   2. the SDK applies it as operation `hv:<runId>:final` and confirms the write of obsigama-sync.json;
+     *   3. the record is saved as "final".
+     * A restart between 1 and 3 repeats step 2 with the journaled payload: never lost, never counted twice.
+     * Only the time played in the current sync context goes into the session; time of other contexts stays local (`kept`).
+     */
+    async finalize(runId, mode, outcome, totalMs, extra, d) {
+      const e = this.entry(runId, mode);
+      if (e.state !== "open") return false;
+      const ctx = this.ctx;
+      const known = Object.values(e.ms).reduce((a, b) => a + b, 0);
+      const own = e.ms[ctx] || 0;
+      const unseen = Math.max(0, totalMs - known);
+      const durationMs = Math.round(Math.min(totalMs > 0 ? totalMs : Infinity, own + (e.ctx === ctx ? unseen : 0)));
+      const keptMs = Math.max(0, Math.round(Math.max(known, totalMs) - durationMs));
+      const keep = {};
+      for (const [c, ms] of Object.entries(e.ms)) if (c !== ctx && ms > 0) keep[c] = Math.round(ms);
+      const rest = keptMs - Object.values(keep).reduce((a, b) => a + b, 0);
+      if (rest > 0) keep.unattributed = rest;
+      const baseBefore = { ...this.base };
+      const stats = { ...d ? this.collect(d) : {}, ...extra.stats ?? {} };
+      const payload = {
+        v: 1,
+        runId,
+        opId: opIdFor(runId),
+        mode,
+        outcome,
+        durationMs,
+        acct: this.client.accountForNewEvents(),
+        at: Date.now(),
+        stats,
+        scores: { ...extra.scores ?? {} },
+        keep
+      };
+      e.state = "pending";
+      e.outcome = outcome;
+      e.op = payload.opId;
+      e.payload = payload;
+      e.durationMs = durationMs;
+      e.keptMs = keptMs;
+      e.at = Date.now();
+      try {
+        await this.saveRunLog();
+      } catch {
+        e.state = "open";
+        delete e.payload;
+        delete e.op;
+        delete e.outcome;
+        delete e.durationMs;
+        delete e.keptMs;
+        this.base = baseBefore;
+        this.retry.push(() => this.finalize(runId, mode, outcome, totalMs, extra, d).then(() => void 0));
+        this.notice("HELLVAULT: \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0437\u0430\u043F\u0438\u0441\u044C \u0437\u0430\u0431\u0435\u0433\u0430 \u0434\u043B\u044F OBSIGAMA. \u0417\u0430\u0431\u0435\u0433 \u0431\u0443\u0434\u0435\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D \u043F\u043E\u0441\u043B\u0435 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0433\u043E \u0443\u0441\u043F\u0435\u0448\u043D\u043E\u0433\u043E \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F.");
+        return false;
+      }
+      return this.complete(runId);
+    }
+    /** Hands a journaled result to the SDK (first time or after a restart) and marks it final once the SDK saved it. */
+    async complete(runId) {
+      const e = this.log.runs[runId];
+      const p = e?.payload;
+      if (!e || e.state !== "pending" || !p) return false;
+      const r = await this.client.endRun({ opId: p.opId, at: p.at, acct: p.acct, durationMs: p.durationMs, stats: p.stats, scores: p.scores });
+      if (e.state !== "pending") return false;
+      if (r.saved) {
+        e.state = "final";
+        delete e.error;
+        e.at = Date.now();
+        for (const [c, ms] of Object.entries(p.keep ?? {})) this.log.kept[c] = (this.log.kept[c] || 0) + ms;
+        await this.saveRunLog().catch(() => {
+        });
+        return true;
+      }
+      e.error = r.conflict ? "conflict" : "sdk-save-failed";
+      this.lastRunLogError = r.conflict ? `run ${runId}: the SDK already has a different result for ${p.opId}` : "obsigama-sync.json could not be written";
+      console.warn("[HELLVAULT] OBSIGAMA run result not saved yet:", this.lastRunLogError);
+      this.saveRunLog().catch(() => {
+      });
+      if (!r.conflict) {
+        this.retry.push(() => this.complete(runId).then(() => void 0));
+        this.notice("HELLVAULT: \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0440\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442 \u0437\u0430\u0431\u0435\u0433\u0430 \u0434\u043B\u044F OBSIGAMA. \u041F\u043E\u043F\u044B\u0442\u043A\u0430 \u0431\u0443\u0434\u0435\u0442 \u043F\u043E\u0432\u0442\u043E\u0440\u0435\u043D\u0430, \u0437\u0430\u0431\u0435\u0433 \u043D\u0435 \u043F\u043E\u0442\u0435\u0440\u044F\u0435\u0442\u0441\u044F \u0438 \u043D\u0435 \u0431\u0443\u0434\u0435\u0442 \u0437\u0430\u0441\u0447\u0438\u0442\u0430\u043D \u0434\u0432\u0430\u0436\u0434\u044B.");
+      }
+      return false;
+    }
+    /** Start-up: pending results journaled before a crash are handed to the SDK again with the same op id and payload. */
+    recoverPending() {
+      const ids = Object.entries(this.log.runs).filter(([, e]) => e.state === "pending" && e.payload).map(([id]) => id);
+      return Promise.all(ids.map((id) => this.complete(id).catch((err) => {
+        console.warn("[HELLVAULT] OBSIGAMA recovery", err);
+        return false;
+      }))).then(() => void 0);
+    }
+    /** Active run time that is in no session, per context (local only; not profile statistics). */
+    keptLocalTime() {
+      return { ...this.log.kept };
+    }
+    notice(text) {
+      try {
+        new import_obsidian.Notice(text, 8e3);
+      } catch {
+      }
+    }
+    async runRetries() {
+      const tasks = this.retry.splice(0);
+      for (const t of tasks) await t().catch(() => {
+      });
     }
     /**
      * Call once when a run ends, AFTER the game updated its own data:
@@ -1807,8 +2111,8 @@ var HELLVAULT_OBSIGAMA = (() => {
         this.client.reportStat("playtime_ms", 144e5);
         activeMs -= 144e5;
       }
-      const stats = { ...this.collect(d), runs: 1, playtime_ms: activeMs };
-      const durationMs = Number.isFinite(run.time) ? Math.max(0, Math.min(Math.round(run.time * 1e3), 864e5)) : 0;
+      const totalMs = msOf(run.time);
+      const stats = { runs: 1, playtime_ms: activeMs };
       const scores = {};
       if (kind === "arena") {
         stats.arena_runs = 1;
@@ -1816,12 +2120,59 @@ var HELLVAULT_OBSIGAMA = (() => {
         if (run.kills > 0) scores.arena_kills = Math.floor(run.kills);
       }
       if (kind === "story" && run.time >= 60) scores.fastest_win_s = Math.round(run.time);
-      void this.client.endRun({ durationMs, stats, scores });
+      const m = modeOf(kind);
+      const outcome = kind === "arena" ? "defeat" : "victory";
+      if (!run.runId) {
+        void this.client.endRun({ durationMs: totalMs, stats: { ...this.collect(d), ...stats }, scores });
+        return Promise.resolve(true);
+      }
+      const e = this.log.runs[run.runId];
+      if (e && e.state !== "open") {
+        if (activeMs > 0) this.client.reportStat("playtime_ms", activeMs);
+        for (const [id, v] of Object.entries(this.collect(d))) this.client.reportStat(id, v);
+        return Promise.resolve(false);
+      }
+      return this.finalize(run.runId, m, outcome, totalMs, { stats, scores }, d).catch((err) => {
+        console.warn("[HELLVAULT] OBSIGAMA run end", err);
+        return false;
+      });
     }
-    /** ShardsView.onClose(): progress made in an unfinished run is queued (no network, not counted as a run). */
-    flushPartial(d) {
-      this.flushActiveTime();
-      for (const [id, v] of Object.entries(this.collect(d))) this.client.reportStat(id, v);
+    /** The saved unfinished run of `mode` was discarded by "Start over": it is an abandoned run. */
+    discardRun(d, mode, saved) {
+      try {
+        const m = modeOf(mode, saved);
+        const id = saved?.runId;
+        if (!id) return Promise.resolve(false);
+        const e = this.entry(id, m);
+        if (m === "arena" ? saved.ended : saved.won) {
+          if (e.state === "open") {
+            e.state = "final";
+            this.saveRunLog().catch(() => {
+            });
+          }
+          return Promise.resolve(false);
+        }
+        const totalMs = msOf(saved.time);
+        if (totalMs <= 0 && Object.keys(e.ms).length === 0) {
+          if (e.state === "open") {
+            e.state = "final";
+            this.saveRunLog().catch(() => {
+            });
+          }
+          return Promise.resolve(false);
+        }
+        return this.finalize(id, m, "abandoned", totalMs, {}, d).catch((err) => {
+          console.warn("[HELLVAULT] OBSIGAMA discarded run", err);
+          return false;
+        });
+      } catch (err) {
+        console.warn("[HELLVAULT] OBSIGAMA discarded run", err);
+        return Promise.resolve(false);
+      }
+    }
+    /** For tests and diagnostics: a copy of the run records. */
+    runRecords() {
+      return JSON.parse(JSON.stringify(this.log.runs));
     }
     /** In ShardsSettingTab.display(); returns a dispose function for hide(). */
     addSettings(containerEl, lang = "ru") {
@@ -3817,6 +4168,9 @@ var Game = class {
     this.applySettings(this.data.settings);
     if (this.data.run) this.loadRun(this.data.run);
     else this.newRun();
+    // OBSIGAMA: a view opened at startup only shows the main menu; nothing is played or resumed yet.
+    this.noteRunView(this.data.run ? (this.data.run.mode || this.mode) : this.mode, this.data.run, true);
+    if (this.data.run && !this.data.run.runId) this.data.run.runId = this.run.runId;
     this.bindInput();
     this.resize();
     if (typeof ResizeObserver !== "undefined") {
@@ -3924,13 +4278,24 @@ var Game = class {
     this.data.lastMode = mode;
     this.world = generateModeWorld(mode);
     const saved = fresh ? null : this.data.runs[mode];
+    // OBSIGAMA: starting a mode over discards its saved unfinished run (an "abandoned" run).
+    if (fresh && this.data.runs[mode]) this.noteRunDiscarded(mode, this.data.runs[mode]);
     this.loadRun(saved || this.freshRun());
     this.data.run = this.snapshot();
     this.data.runs[mode] = this.data.run;
+    this.noteRunView(mode, saved, false);
     this.state = "menu";
     this.persist();
     if (this.run.awaitingUpgrade) this.openMenu("upgrade");
     else this.resume();
+  }
+  noteRunDiscarded(mode, saved) {
+    try { this.opts.onRunDiscarded?.(mode, saved); }
+    catch (e) { console.warn("[HELLVAULT] OBSIGAMA discarded run", e); }
+  }
+  noteRunView(mode, saved, startup) {
+    try { this.opts.onRunView?.(mode, saved, startup, this.run?.runId); }
+    catch (e) { console.warn("[HELLVAULT] OBSIGAMA run view", e); }
   }
   // Поле кратчайших путей позволяет врагам обходить стены, а не упираться в них.
   navigation() {
@@ -4091,7 +4456,7 @@ var Game = class {
     this.data.records.sort((a, b) => b.wave - a.wave || b.kills - a.kills || b.time - a.time);
     this.data.records = this.data.records.slice(0, 10);
     try {
-      this.opts.onRunEnd?.("arena", { kills: r.kills, time: r.time, completedWave: r.completedWave });
+      this.opts.onRunEnd?.("arena", { kills: r.kills, time: r.time, completedWave: r.completedWave, runId: r.runId });
     } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     this.data.runs.arena = null;
     this.data.run = null;
@@ -4103,7 +4468,7 @@ var Game = class {
     this.run.bossDead = true;
     this.data.progress.stats.linear_wins = (this.data.progress.stats.linear_wins || 0) + 1;
     try {
-      this.opts.onRunEnd?.("linear", { kills: this.run.kills, time: this.run.time });
+      this.opts.onRunEnd?.("linear", { kills: this.run.kills, time: this.run.time, runId: this.run.runId });
     } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     this.sfx.play("win");
     this.persist();
@@ -4162,6 +4527,8 @@ var Game = class {
   freshRun() {
     const s = this.world.start;
     return {
+      // Stable identity of this run for OBSIGAMA: created once per new run, kept in the save, never reused.
+      runId: newRunId(),
       x: s.x,
       y: s.y,
       a: s.a,
@@ -4939,7 +5306,7 @@ var Game = class {
     this.checkAch();
     if (first) {
       try {
-        this.opts.onRunEnd?.("story", { kills: this.run.kills, time: this.run.time });
+        this.opts.onRunEnd?.("story", { kills: this.run.kills, time: this.run.time, runId: this.run.runId });
       } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     }
     this.persist();
@@ -6112,6 +6479,23 @@ function defaultData() {
     run: null
   };
 }
+// Run ids for OBSIGAMA: random, never derived from time, kills or other run values.
+function newRunId() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  } catch (e) { /* fall through */ }
+  return "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
+}
+// Additive save migration: saved runs from earlier versions get a run id; nothing else changes, nothing is removed.
+function ensureRunIds(d) {
+  let changed = false;
+  for (const mode of ["story", "linear", "arena"]) {
+    const r = d.runs[mode];
+    if (r && typeof r === "object" && typeof r.runId !== "string") { r.runId = newRunId(); changed = true; }
+  }
+  if (d.run && typeof d.run === "object" && typeof d.run.runId !== "string") { d.run.runId = newRunId(); changed = true; }
+  return changed;
+}
 function mergeData(raw) {
   const d = defaultData();
   if (!raw || typeof raw !== "object") return d;
@@ -6176,6 +6560,8 @@ var ShardsView = class extends import_obsidian.ItemView {
       onActiveTime: (seconds) => this.plugin.obsigama?.recordActiveTime(seconds),
       onRunPause: () => this.plugin.obsigama?.flushActiveTime(),
       onRunEnd: (kind, run) => this.plugin.obsigama?.endRun(this.plugin.data, kind, run),
+      onRunDiscarded: (mode, saved) => this.plugin.obsigama?.discardRun(this.plugin.data, mode, saved),
+      onRunView: (mode, saved, startup, runId) => this.plugin.obsigama?.viewRun(mode, saved, startup, runId),
       onExportLore: () => this.plugin.exportLore()
     });
   }
@@ -6201,6 +6587,7 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
   }
   async onload() {
     this.data = mergeData(await this.loadData());
+    if (ensureRunIds(this.data)) this.requestSave();
     for (const event of ["create", "delete"]) {
       this.registerEvent(this.app.vault.on(event, () => this.invalidateNoteIndex()));
     }
@@ -6463,7 +6850,7 @@ var ShardsSettingTab = class extends import_obsidian.PluginSettingTab {
       this.plugin.app.workspace.detachLeavesOfType(VIEW_TYPE_SHARDS);
       const keep = this.plugin.data.settings;
       this.plugin.data = mergeData({ settings: keep });
-      try { this.plugin.obsigama?.rebase(this.plugin.data); }
+      try { this.plugin.obsigama?.resetRuns(); this.plugin.obsigama?.rebase(this.plugin.data); }
       catch (e) { console.warn("[HELLVAULT] OBSIGAMA reset", e); }
       await this.plugin.flushSave();
       new import_obsidian.Notice(tr("Прогресс HELLVAULT сброшен"));

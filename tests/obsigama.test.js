@@ -91,7 +91,7 @@ test("legacy totals stay local by default, backfill once after consent, and sync
     assert.equal(run.find((event) => event.type === "stat" && event.payload.id === "kills").payload.value, 3);
     assert.equal(run.find((event) => event.type === "score" && event.payload.lb === "fastest_win_s").payload.value, 300);
     assert.equal(run.some((event) => event.type === "achievement"), false);
-    assert.ok([...files.keys()].every((name) => name.endsWith("/obsigama-sync.json") || name.endsWith("/obsigama-sync.json.bak")), "the SDK must not write data.json");
+    assert.ok([...files.keys()].every((name) => name.endsWith("/obsigama-sync.json") || name.endsWith("/obsigama-sync.json.bak") || name.includes("/obsigama-runs.json")), "the SDK must not write data.json");
   } finally { bridge.client.destroy(); }
 });
 
@@ -202,7 +202,7 @@ test("partial active time survives a reload and the completed run does not count
     assert.equal(bridge.client.getStats().playtime_ms, 12_500);
     assert.equal(bridge.client.getStats().runs, undefined);
     bridge.client.destroy();
-    await waitUntil(() => [...files.values()].some((raw) => JSON.parse(raw).stats.playtime_ms === 12_500));
+    await waitUntil(() => [...files.entries()].filter(([name]) => name.endsWith("/obsigama-sync.json")).map(([, raw]) => raw).some((raw) => JSON.parse(raw).stats.playtime_ms === 12_500));
     bridge = await context.HELLVAULT_OBSIGAMA.HellvaultObsigama.init(plugin, data);
     assert.equal(bridge.client.getStats().playtime_ms, 12_500);
     bridge.recordActiveTime(7.5);
