@@ -1806,6 +1806,7 @@ var Game = class {
     else this.newRun();
     // OBSIGAMA: a view opened at startup only shows the main menu; nothing is played or resumed yet.
     this.noteRunView(this.data.run ? (this.data.run.mode || this.mode) : this.mode, this.data.run, true);
+    if (this.data.run && !this.data.run.runId) this.data.run.runId = this.run.runId;
     this.bindInput();
     this.resize();
     if (typeof ResizeObserver !== "undefined") {
@@ -1929,7 +1930,7 @@ var Game = class {
     catch (e) { console.warn("[HELLVAULT] OBSIGAMA discarded run", e); }
   }
   noteRunView(mode, saved, startup) {
-    try { this.opts.onRunView?.(mode, saved, startup); }
+    try { this.opts.onRunView?.(mode, saved, startup, this.run?.runId); }
     catch (e) { console.warn("[HELLVAULT] OBSIGAMA run view", e); }
   }
   // Поле кратчайших путей позволяет врагам обходить стены, а не упираться в них.
@@ -2091,7 +2092,7 @@ var Game = class {
     this.data.records.sort((a, b) => b.wave - a.wave || b.kills - a.kills || b.time - a.time);
     this.data.records = this.data.records.slice(0, 10);
     try {
-      this.opts.onRunEnd?.("arena", { kills: r.kills, time: r.time, completedWave: r.completedWave });
+      this.opts.onRunEnd?.("arena", { kills: r.kills, time: r.time, completedWave: r.completedWave, runId: r.runId });
     } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     this.data.runs.arena = null;
     this.data.run = null;
@@ -2103,7 +2104,7 @@ var Game = class {
     this.run.bossDead = true;
     this.data.progress.stats.linear_wins = (this.data.progress.stats.linear_wins || 0) + 1;
     try {
-      this.opts.onRunEnd?.("linear", { kills: this.run.kills, time: this.run.time });
+      this.opts.onRunEnd?.("linear", { kills: this.run.kills, time: this.run.time, runId: this.run.runId });
     } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     this.sfx.play("win");
     this.persist();
@@ -2162,6 +2163,8 @@ var Game = class {
   freshRun() {
     const s = this.world.start;
     return {
+      // Stable identity of this run for OBSIGAMA: created once per new run, kept in the save, never reused.
+      runId: newRunId(),
       x: s.x,
       y: s.y,
       a: s.a,
@@ -2939,7 +2942,7 @@ var Game = class {
     this.checkAch();
     if (first) {
       try {
-        this.opts.onRunEnd?.("story", { kills: this.run.kills, time: this.run.time });
+        this.opts.onRunEnd?.("story", { kills: this.run.kills, time: this.run.time, runId: this.run.runId });
       } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     }
     this.persist();
@@ -4112,6 +4115,23 @@ function defaultData() {
     run: null
   };
 }
+// Run ids for OBSIGAMA: random, never derived from time, kills or other run values.
+function newRunId() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  } catch (e) { /* fall through */ }
+  return "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
+}
+// Additive save migration: saved runs from earlier versions get a run id; nothing else changes, nothing is removed.
+function ensureRunIds(d) {
+  let changed = false;
+  for (const mode of ["story", "linear", "arena"]) {
+    const r = d.runs[mode];
+    if (r && typeof r === "object" && typeof r.runId !== "string") { r.runId = newRunId(); changed = true; }
+  }
+  if (d.run && typeof d.run === "object" && typeof d.run.runId !== "string") { d.run.runId = newRunId(); changed = true; }
+  return changed;
+}
 function mergeData(raw) {
   const d = defaultData();
   if (!raw || typeof raw !== "object") return d;
@@ -4177,7 +4197,7 @@ var ShardsView = class extends import_obsidian.ItemView {
       onRunPause: () => this.plugin.obsigama?.flushActiveTime(),
       onRunEnd: (kind, run) => this.plugin.obsigama?.endRun(this.plugin.data, kind, run),
       onRunDiscarded: (mode, saved) => this.plugin.obsigama?.discardRun(this.plugin.data, mode, saved),
-      onRunView: (mode, saved, startup) => this.plugin.obsigama?.viewRun(mode, saved, startup),
+      onRunView: (mode, saved, startup, runId) => this.plugin.obsigama?.viewRun(mode, saved, startup, runId),
       onExportLore: () => this.plugin.exportLore()
     });
   }
@@ -4203,6 +4223,7 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
   }
   async onload() {
     this.data = mergeData(await this.loadData());
+    if (ensureRunIds(this.data)) this.requestSave();
     for (const event of ["create", "delete"]) {
       this.registerEvent(this.app.vault.on(event, () => this.invalidateNoteIndex()));
     }

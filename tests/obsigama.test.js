@@ -202,7 +202,7 @@ test("partial active time survives a reload and the completed run does not count
     assert.equal(bridge.client.getStats().playtime_ms, 12_500);
     assert.equal(bridge.client.getStats().runs, undefined);
     bridge.client.destroy();
-    await waitUntil(() => [...files.values()].some((raw) => JSON.parse(raw).stats.playtime_ms === 12_500));
+    await waitUntil(() => [...files.entries()].filter(([name]) => name.endsWith("/obsigama-sync.json")).map(([, raw]) => raw).some((raw) => JSON.parse(raw).stats.playtime_ms === 12_500));
     bridge = await context.HELLVAULT_OBSIGAMA.HellvaultObsigama.init(plugin, data);
     assert.equal(bridge.client.getStats().playtime_ms, 12_500);
     bridge.recordActiveTime(7.5);
