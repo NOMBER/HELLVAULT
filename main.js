@@ -38,7 +38,7 @@ var HELLVAULT_OBSIGAMA = (() => {
   var PLATFORM_READY_EVENT = "obsigama:ready";
   var PLATFORM_UNLOAD_EVENT = "obsigama:unload";
   var PROTOCOL_VERSION = 1;
-  var SDK_VERSION = "0.2.0";
+  var SDK_VERSION = "0.2.1";
   var FEATURE_BATCHED_EVENTS = "batched-events";
 
   // src/obsigama/sdk/manifest.ts
@@ -115,7 +115,8 @@ var HELLVAULT_OBSIGAMA = (() => {
       attempts: 0,
       lastSyncAt: null,
       lastError: null,
-      server: {}
+      server: {},
+      ops: {}
     };
   }
   var isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
@@ -145,6 +146,11 @@ var HELLVAULT_OBSIGAMA = (() => {
     s.lastError = typeof raw.lastError === "string" ? raw.lastError : null;
     if (isObj(raw.server)) {
       for (const [k, v] of Object.entries(raw.server)) if (finite(v) || typeof v === "string") s.server[k] = v;
+    }
+    if (isObj(raw.ops)) {
+      for (const [k, v] of Object.entries(raw.ops)) if (isObj(v) && typeof v.h === "string" && finite(v.at)) s.ops[k] = { h: v.h, at: v.at };
+    } else if (Array.isArray(raw.ops)) {
+      for (const k of raw.ops) if (typeof k === "string") s.ops[k] = { h: "", at: 0 };
     }
     return s;
   }
@@ -243,6 +249,10 @@ var HELLVAULT_OBSIGAMA = (() => {
     return now.toString(36).padStart(9, "0") + counter.toString(36).padStart(2, "0") + r;
   }
   var SERVER_DEFAULT_MAX_DELTA = 1e6;
+  function opsOf(a, b) {
+    if (!a.ops?.length && !b.ops?.length) return {};
+    return { ops: [.../* @__PURE__ */ new Set([...a.ops ?? [], ...b.ops ?? []])] };
+  }
   var runs = (e) => e.type === "stat" ? Math.max(1, Math.floor(e.payload.n ?? 1)) : 1;
   function compact(q, mergeCap2) {
     const out = [];
@@ -258,7 +268,7 @@ var HELLVAULT_OBSIGAMA = (() => {
             const prev = out[i];
             const sum = prev.payload.value + e.payload.value;
             if (sum <= cap) {
-              out[i] = { ...prev, at: e.at, payload: { id: prev.payload.id, value: sum, n: runs(prev) + runs(e) } };
+              out[i] = { ...prev, ...opsOf(prev, e), at: e.at, payload: { id: prev.payload.id, value: sum, n: runs(prev) + runs(e) } };
               continue;
             }
           }
@@ -285,7 +295,9 @@ var HELLVAULT_OBSIGAMA = (() => {
           out2.push(e);
           return;
         }
-        out2[i] = merge(out2[i], e);
+        const prev = out2[i];
+        const m = merge(prev, e);
+        out2[i] = prev.ops?.length || e.ops?.length ? { ...m, ...opsOf(prev, e) } : m;
       };
       for (const e of q) {
         if (e.sent) {
@@ -298,11 +310,12 @@ var HELLVAULT_OBSIGAMA = (() => {
           const dur = e.type === "session" ? e.payload.durationMs : e.payload.durationMs;
           const longest = e.type === "session" ? e.payload.durationMs : e.payload.longestMs;
           const day = e.type === "session" ? utcDay(e.at) : e.payload.day;
-          const roll = { idem: e.idem, at: e.at, type: "sessions", acct: e.acct ?? null, payload: { count, durationMs: dur, longestMs: longest, day } };
+          const roll = { idem: e.idem, at: e.at, type: "sessions", acct: e.acct ?? null, ...e.ops ? { ops: e.ops } : {}, payload: { count, durationMs: dur, longestMs: longest, day } };
           put(`s|${acct}|${byDay ? day : ""}`, roll, (prev, cur) => {
             const a = prev, b = cur;
             return {
               ...a,
+              ...opsOf(a, b),
               idem: newIdem(now),
               at: Math.max(a.at, b.at),
               payload: {
@@ -324,7 +337,7 @@ var HELLVAULT_OBSIGAMA = (() => {
               const a = prev, b = cur;
               const n = Math.min(runs(a) + runs(b), MAX_RUNS_PER_EVENT);
               const value = Math.min(a.payload.value + b.payload.value, n * cap);
-              return { ...a, idem: newIdem(now), at: Math.max(a.at, b.at), payload: { id, value, n } };
+              return { ...a, ...opsOf(a, b), idem: newIdem(now), at: Math.max(a.at, b.at), payload: { id, value, n } };
             });
             continue;
           }
@@ -357,7 +370,7 @@ var HELLVAULT_OBSIGAMA = (() => {
         out2.push(e);
       }
       return out2.filter((e) => e != null).map(
-        (e) => !e.sent && e.type === "sessions" && e.payload.count === 1 ? { idem: e.idem, at: e.at, type: "session", acct: e.acct ?? null, payload: { durationMs: e.payload.durationMs } } : e
+        (e) => !e.sent && e.type === "sessions" && e.payload.count === 1 ? { idem: e.idem, at: e.at, type: "session", acct: e.acct ?? null, ...e.ops ? { ops: e.ops } : {}, payload: { durationMs: e.payload.durationMs } } : e
       );
     };
     let out = pass(true);
@@ -420,7 +433,7 @@ var HELLVAULT_OBSIGAMA = (() => {
     return { idem, at: e.at, type: "stat", payload: { id: s.payload.id, value } };
   }
   function toWire(e) {
-    const { sent: _s, acct: _a, mode: _m, part: _p, total: _t, ...w } = e;
+    const { sent: _s, acct: _a, mode: _m, part: _p, total: _t, ops: _o, ...w } = e;
     return w;
   }
   function takeBatch(q, max = MAX_BATCH, opts = {}) {
@@ -535,6 +548,22 @@ var HELLVAULT_OBSIGAMA = (() => {
   }
 
   // src/obsigama/sdk/client.ts
+  var MAX_DONE_OPS = 1e3;
+  var DONE_OP_KEEP_MS = 30 * 24 * 36e5;
+  var OP_ID = /^[A-Za-z0-9:_.-]{1,48}$/;
+  function fingerprint(v) {
+    const str = JSON.stringify(v);
+    let h1 = 3735928559, h2 = 1103547991;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
+    h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+  }
+  var byKey = (o) => Object.entries(o ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   var DEFAULT_PLATFORM_NAME = "OBSIGAMA";
   var SClient = class _SClient {
     constructor(opts) {
@@ -551,6 +580,12 @@ var HELLVAULT_OBSIGAMA = (() => {
       __publicField(this, "retryTimer", null);
       __publicField(this, "saveTimer", null);
       __publicField(this, "saving", Promise.resolve());
+      /** operations applied in memory whose write is not confirmed yet */
+      __publicField(this, "unsaved", /* @__PURE__ */ new Set());
+      /** …of those, the ones whose last write failed */
+      __publicField(this, "saveFailed", /* @__PURE__ */ new Set());
+      /** endRun() calls with an opId still running (concurrent calls with the same id wait for the first) */
+      __publicField(this, "inflight", /* @__PURE__ */ new Map());
       __publicField(this, "unsubPlatform", null);
       __publicField(this, "boundApi", null);
       __publicField(this, "destroyed", false);
@@ -621,31 +656,115 @@ var HELLVAULT_OBSIGAMA = (() => {
      * and go out with the next run or when OBSIGAMA comes back. Never throws.
      */
     async endRun(r) {
+      const res = (status, o = {}) => ({ status, queued: false, duplicate: false, saved: false, conflict: false, ...o });
       try {
-        const at = this.now();
-        const ev = [];
+        const op = r.opId != null && typeof r.opId === "string" && OP_ID.test(r.opId) ? r.opId : null;
+        if (r.opId != null && !op) this.log(`[OBSIGAMA SDK] invalid opId "${String(r.opId).slice(0, 60)}" (ignored)`);
+        const at = r.at != null && Number.isFinite(r.at) && r.at > 0 ? Math.round(r.at) : this.now();
+        const acct = r.acct === void 0 ? void 0 : typeof r.acct === "string" && r.acct.length <= 200 ? r.acct : null;
         const dur = r.durationMs != null && Number.isFinite(r.durationMs) ? Math.max(0, Math.round(r.durationMs)) : 0;
-        ev.push({ idem: newIdem(at), at, type: "session", payload: { durationMs: dur } });
-        for (const [id, v] of Object.entries(r.stats ?? {})) {
-          if (applyStat(this.state, this.manifest, id, v, at)) ev.push({ idem: newIdem(at), at, type: "stat", payload: { id, value: v } });
-          else this.log(`[OBSIGAMA SDK] unknown or invalid stat "${id}"`);
-        }
-        for (const [lb, v] of Object.entries(r.scores ?? {})) {
-          if (applyScore(this.state, this.manifest, lb, v, at) !== "invalid") ev.push({ idem: newIdem(at), at, type: "score", payload: { lb, value: v } });
-          else this.log(`[OBSIGAMA SDK] invalid score for "${lb}"`);
-        }
-        for (const id of r.achievements ?? []) {
-          if (applyAchievement(this.state, this.manifest, id, at)) {
-            ev.push({ idem: newIdem(at), at, type: "achievement", payload: { id, unlockedAt: at } });
-            this.emit("achievement", { id, source: "local" });
+        const stats = byKey(r.stats), scores = byKey(r.scores);
+        const achs = [...new Set(r.achievements ?? [])].sort();
+        const h = op ? fingerprint({ d: dur, s: stats, c: scores, a: achs, t: r.at === void 0 ? null : at, o: acct === void 0 ? "~" : acct }) : "";
+        if (op) {
+          const known = this.state.ops[op];
+          if (known) {
+            if (known.h && known.h !== h) {
+              this.log(`[OBSIGAMA SDK] opId "${op}" was already used for a different result: refused, nothing changed`);
+              return res("conflict", { conflict: true });
+            }
+            const running = this.inflight.get(op);
+            if (running) {
+              const first = await running;
+              return { ...first, queued: false, duplicate: true };
+            }
+            if (!this.unsaved.has(op)) return res("saved", { duplicate: true, saved: true });
+            const saved = await this.persist();
+            return res(saved ? "saved" : "save-failed", { duplicate: true, saved });
           }
         }
-        this.queue(ev);
-        this.afterLocalChange(at, false);
-        await this.persist();
-        if (this.state.connect) await this.flush();
+        const run = (async () => {
+          const ev = [];
+          let n = 0;
+          const key = () => op ? `${op}#${n++}` : newIdem(at);
+          ev.push({ idem: key(), at, type: "session", payload: { durationMs: dur } });
+          for (const [id, v] of stats) {
+            if (applyStat(this.state, this.manifest, id, v, at)) ev.push({ idem: key(), at, type: "stat", payload: { id, value: v } });
+            else this.log(`[OBSIGAMA SDK] unknown or invalid stat "${id}"`);
+          }
+          for (const [lb, v] of scores) {
+            if (applyScore(this.state, this.manifest, lb, v, at) !== "invalid") ev.push({ idem: key(), at, type: "score", payload: { lb, value: v } });
+            else this.log(`[OBSIGAMA SDK] invalid score for "${lb}"`);
+          }
+          for (const id of achs) {
+            if (applyAchievement(this.state, this.manifest, id, at)) {
+              ev.push({ idem: key(), at, type: "achievement", payload: { id, unlockedAt: at } });
+              this.emit("achievement", { id, source: "local" });
+            }
+          }
+          if (op) for (const e of ev) e.ops = [op];
+          this.queue(ev, acct);
+          if (op) {
+            this.state.ops[op] = { h, at: this.now() };
+            this.unsaved.add(op);
+            this.pruneOps();
+          }
+          this.afterLocalChange(at, false);
+          const saved = await this.persist();
+          if (this.state.connect) await this.flush();
+          return res(saved ? "saved" : "save-failed", { queued: true, saved });
+        })();
+        if (!op) return await run;
+        this.inflight.set(op, run);
+        try {
+          return await run;
+        } finally {
+          this.inflight.delete(op);
+        }
       } catch (e) {
         this.log("[OBSIGAMA SDK] endRun failed", e);
+        return res("error");
+      }
+    }
+    /**
+     * The account a result made now would belong to (SDK 0.2.1): the linked account while it is (or may be) the one
+     * signed in, otherwise null (unassigned). Store it with an operation you may repeat and pass it as RunResult.acct.
+     */
+    accountForNewEvents() {
+      const api = this.platform();
+      return accountForNewEvents(this.state.connect, this.state.linkedUserId, api ? safe(() => api.getStatus()) ?? null : null);
+    }
+    /** Where the operation `opId` stands on this device (SDK 0.2.1); null = unknown here (never applied, or pruned). */
+    getOp(opId) {
+      const rec = this.state.ops[opId];
+      if (!rec) return null;
+      if (this.unsaved.has(opId)) return { state: this.saveFailed.has(opId) ? "save-failed" : "prepared", durable: false, at: rec.at };
+      return { state: this.queuedOps().has(opId) ? "queued" : "acknowledged", durable: true, at: rec.at };
+    }
+    /** True if endRun() with this operation id was applied on this device (in memory; see getOp() for durability). */
+    hasOp(opId) {
+      return this.state.ops[opId] != null;
+    }
+    queuedOps() {
+      const out = /* @__PURE__ */ new Set();
+      for (const e of this.state.queue) for (const o of e.ops ?? []) out.add(o);
+      return out;
+    }
+    /**
+     * Retention: an operation id is kept while any of its events is queued, while its write is unconfirmed or running,
+     * and otherwise for at least DONE_OP_KEEP_MS and as one of the newest MAX_DONE_OPS. Only completed operations older
+     * than both limits are removed (oldest first).
+     */
+    pruneOps() {
+      const ids = Object.keys(this.state.ops);
+      if (ids.length <= MAX_DONE_OPS) return;
+      const busy = this.queuedOps();
+      const old = this.now() - DONE_OP_KEEP_MS;
+      const removable = ids.filter((id) => !busy.has(id) && !this.unsaved.has(id) && !this.inflight.has(id) && this.state.ops[id].at < old).sort((a, b) => this.state.ops[a].at - this.state.ops[b].at);
+      let extra = ids.length - MAX_DONE_OPS;
+      for (const id of removable) {
+        if (extra-- <= 0) break;
+        delete this.state.ops[id];
       }
     }
     /**
@@ -842,7 +961,13 @@ var HELLVAULT_OBSIGAMA = (() => {
       }
       this.busy = true;
       this.notifyStatus();
-      await this.persist();
+      if (!await this.persist()) {
+        this.busy = false;
+        this.state.lastError = "local save failed";
+        this.state.attempts++;
+        this.scheduleRetry(backoffMs(this.state.attempts));
+        return;
+      }
       if (!this.stillSendable(api, key)) {
         this.busy = false;
         return;
@@ -909,10 +1034,9 @@ var HELLVAULT_OBSIGAMA = (() => {
       if (this.state.snapshotFor === ps.userId) this.state.snapshotFor = key;
       for (const e of this.state.queue) if (e.acct === ps.userId) e.acct = key;
     }
-    queue(events) {
+    queue(events, owner) {
       if (!events.length) return;
-      const api = this.platform();
-      const acct = accountForNewEvents(this.state.connect, this.state.linkedUserId, api ? safe(() => api.getStatus()) ?? null : null);
+      const acct = owner !== void 0 ? owner : this.accountForNewEvents();
       for (const e of events) e.acct = acct;
       this.state.queue.push(...events);
       if (this.state.queue.length > ROLLUP_AT) {
@@ -991,10 +1115,26 @@ var HELLVAULT_OBSIGAMA = (() => {
         }
       }
     }
+    /** Resolves true when written, false when the write failed (logged; never reported as saved). */
     persist() {
       const snapshot = JSON.parse(JSON.stringify(this.state));
-      this.saving = this.saving.then(() => this.storage.save(snapshot)).catch((e) => this.log("[OBSIGAMA SDK] save failed", e));
-      return this.saving;
+      const ops = [...this.unsaved];
+      const write = this.saving.then(() => this.storage.save(snapshot)).then(
+        () => {
+          for (const o of ops) {
+            this.unsaved.delete(o);
+            this.saveFailed.delete(o);
+          }
+          return true;
+        },
+        (e) => {
+          for (const o of ops) if (this.unsaved.has(o)) this.saveFailed.add(o);
+          this.log("[OBSIGAMA SDK] save failed", e);
+          return false;
+        }
+      );
+      this.saving = write.then(() => void 0);
+      return write;
     }
     saveSoon() {
       if (this.saveTimer != null || this.destroyed) return;
