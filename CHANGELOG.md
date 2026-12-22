@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased: OBSIGAMA SDK 0.2.3 (draft)
+
+- Connecting HELLVAULT to an ObsiGama account no longer sends this device's totals to it. On a shared device account B
+  got account A's kills, deaths, best arena wave and achievements after allowing the game (reproduced on Postgres v7).
+- "Import local progress into @user" is a separate, explicit button in the settings (ObsiGama asks to confirm).
+- Existing saves, achievements, history and queues are kept; nothing is assigned to an account by guessing.
+
 ## Unreleased: complete kill history and finalization fixes (draft, Stage IV-A.5)
 
 - **Kill history without a limit.** Every kill (type, note, player, mode, run time, date) is kept in an archive in the plugin folder (`kills/`, monthly files of at most 5,000 entries, each with a `.bak` copy). The old in-save list (`killLog`, capped earlier) is moved there once on first start: copied, read back and verified before anything else; the save is not shortened.

@@ -14,17 +14,18 @@ const context = vm.createContext({
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "main.js"), "utf8"), context);
 
-function fakeHub() {
+// SDK 0.2.3: allowing a game is not an import; the player's import choice comes from the hub's dialog (link-choices)
+function fakeHub({ importOnConsent = true } = {}) {
   const status = { enabled: true, configured: true, signedIn: true, userId: "player-1", username: "player" };
   const sent = [];
   let linked = false;
   let links = 0;
   const api = {
-    protocol: 1, platformName: "OBSIGAMA",
+    protocol: 1, platformName: "OBSIGAMA", features: ["link-choices"],
     getStatus: () => ({ ...status }),
     onStatusChange: () => () => {},
     isLinked: () => linked,
-    async requestLink() { links++; linked = true; return { ok: true, userId: status.userId }; },
+    async requestLink() { links++; linked = true; return { ok: true, userId: status.userId, importLocal: importOnConsent, assignUnassigned: true }; },
     async submit(request) {
       sent.push(JSON.parse(JSON.stringify(request)));
       return { ok: true, results: request.events.map((event) => ({ idem: event.idem, status: "accepted" })), unlocked: [], badges: [], stats: {} };
@@ -59,7 +60,7 @@ async function waitUntil(predicate) {
   throw new Error("Timed out waiting for the async SDK operation");
 }
 
-test("legacy totals stay local by default, backfill once after consent, and sync completed runs", async () => {
+test("legacy totals stay local by default, are imported once only when the player chooses import in the consent, and sync completed runs", async () => {
   const hub = fakeHub();
   const { plugin, files } = fakePlugin(hub);
   const data = context.mergeData({
@@ -293,5 +294,21 @@ test("each mode has its own multi-bar soundtrack with a distinct tempo and melod
     assert.ok(track.roots.length >= 16);
     assert.equal(track.bass.length, 16);
     assert.equal(track.lead.length, 16);
+  }
+});
+
+test("SDK 0.2.3: connecting without the import choice sends none of the device's legacy totals", async () => {
+  const hub = fakeHub({ importOnConsent: false });
+  const { plugin } = fakePlugin(hub);
+  const data = context.mergeData({ progress: { stats: { kills: 40, wins: 1 }, achievements: { first_blood: 123 } }, records: [{ wave: 5, kills: 38, time: 210 }] });
+  const bridge = await context.HELLVAULT_OBSIGAMA.HellvaultObsigama.init(plugin, data);
+  try {
+    await bridge.client.setConnect(true);
+    assert.equal(hub.links, 1);
+    assert.equal(hub.sent.some((r) => r.events.some((e) => e.type === "snapshot")), false);
+    assert.equal(bridge.client.getStats().kills, 40, "local totals stay on the device");
+    assert.ok(bridge.client.getStatus().importable > 0, "the player can still import them explicitly");
+  } finally {
+    bridge.client.destroy();
   }
 });
