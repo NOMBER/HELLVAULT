@@ -1324,12 +1324,39 @@ var WEAPONS = [
 // UI and narrative localization. IDs and save data remain language-independent.
 var GAME_LANGUAGE = "ru";
 var EN_RUNTIME = {
+  "Загрузка истории…": "Loading history…",
+  "Вся история хранится локально в этом хранилище и никуда не отправляется. Записей: {0}. Нажмите на название заметки, чтобы открыть её.": "The whole history is stored locally in this vault and is never sent anywhere. Entries: {0}. Click a note name to open it.",
+  "Журнал не удалось сохранить: {0}. Новые записи сохранятся при следующей попытке.": "The kill log could not be saved: {0}. New entries are saved on the next attempt.",
+  "Последние 1000": "Last 1,000",
+  "Вся история": "All-time history",
+  "Экспорт JSON": "Export JSON",
+  "Экспорт CSV": "Export CSV",
+  "Очистить…": "Clear…",
+  "Показать ещё ({0})": "Show more ({0})",
+  "Враг или заметка": "Enemy or note",
+  "С даты": "From date",
+  "По дату": "To date",
+  "Все режимы": "All modes",
+  "История": "Story",
+  "Линейный путь": "Linear path",
+  "Найти": "Search",
+  "Найдено: {0} · страница {1} из {2}": "Found: {0} · page {1} of {2}",
+  "← Новее": "← Newer",
+  "Старее →": "Older →",
+  "Неизвестная дата": "Unknown date",
+  "забег {0}": "run {0}",
+  "Удаляются только записи журнала убийств. Не затрагиваются: общее число убийств, достижения, сохранения, рекорды арены, статистика OBSIGAMA, история завершённых забегов и очередь синхронизации.": "Only kill log entries are deleted. Not affected: total kills, achievements, saves, arena records, OBSIGAMA statistics, the history of finished runs and the sync queue.",
+  "Всё до выбранной даты": "Everything before the chosen date",
+  "Будут удалены все {0} записей журнала, включая записи без даты. Это нельзя отменить; при необходимости сначала сделайте экспорт.": "All {0} kill log entries will be deleted, including entries without a date. This cannot be undone; export first if needed.",
+  "Будут удалены {0} записей до {1}. Записи без даты останутся. Это нельзя отменить.": "{0} entries before {1} will be deleted. Entries without a date stay. This cannot be undone.",
+  "Удалить {0} записей": "Delete {0} entries",
+  "Удалено записей журнала: {0}": "Kill log entries deleted: {0}",
+  "Журнал сохранён в «{0}» ({1} записей)": "Kill log saved to “{0}” ({1} entries)",
   "Игрок": "Player",
   "убил": "killed",
   "Убийства": "Kills",
   "ЖУРНАЛ УБИЙСТВ": "KILL LOG",
   "Здесь появятся побеждённые враги и ссылки на их заметки.": "Defeated enemies and links to their notes will appear here.",
-  "Последние 1000 убийств хранятся локально. Нажмите на название заметки, чтобы открыть её.": "The last 1,000 kills are stored locally. Click a note name to open it.",
   "Заметка не найдена": "Note not found",
   "число": "number",
   "Громкость эффектов": "Effects volume",
@@ -2704,9 +2731,11 @@ var Game = class {
       time: Math.max(0, Math.floor(this.run.time || 0)),
       at: Date.now()
     };
-    const log = this.data.progress.killLog || (this.data.progress.killLog = []);
-    log.push(entry);
-    if (log.length > 1000) log.splice(0, log.length - 1000);
+    // Stage IV-A.5B: the full history lives in the kill archive (plugin folder, batched writes); without one (tests,
+    // embedding) the entry goes to data.progress.killLog. Nothing is deleted by count any more.
+    const stored = this.opts.onKill ? this.opts.onKill(entry) : null;
+    if (!stored) (this.data.progress.killLog || (this.data.progress.killLog = [])).push(entry);
+    else if (this.killCache) this.killCache.push(stored);
     if (this.killFeed) {
       const item = el("div", "vs-kill-feed-item", void 0, this.killFeed);
       el("span", "vs-kill-feed-player", player, item);
@@ -3825,28 +3854,134 @@ var Game = class {
       for (const value of [i + 1, r.wave, r.kills, fmtTime(r.time), { easy: tr("Лёгкая"), normal: tr("Средняя"), hard: tr("Хард") }[r.difficulty] || r.difficulty, new Date(r.date).toLocaleDateString(gameLocale())]) el("td", void 0, String(value), tr);
     });
   }
+  killSource() {
+    try { return this.opts.killArchive?.() || null; } catch { return null; }
+  }
+  /** Every kill (oldest first) from the one data source: the archive, or the save's own list without an archive. */
+  killList() {
+    const arc = this.killSource();
+    if (!arc) return (this.data.progress.killLog || []).map((e, i) => ({ ...HV_KILLS.clean(e), id: "m" + i })).filter((e) => e.type);
+    if (this.killCache) return this.killCache;
+    if (!this.killLoading) {
+      this.killLoading = true;
+      if (!this.killUnsub) this.killUnsub = arc.onChange(() => { this.killCache = null; });
+      arc.all().then((list) => {
+        this.killCache = list;
+        this.killLoading = false;
+        if (this.state !== "playing" && this.tab === "kills") this.buildMenu();
+      }, (e) => { this.killLoading = false; console.warn("[HELLVAULT] Kill log load", e); });
+    }
+    return null;
+  }
   menuKills(body) {
     el("h2", "vs-win-title", tr("ЖУРНАЛ УБИЙСТВ"), body);
-    const log = this.data.progress.killLog || [];
-    if (!log.length) {
+    const v = this.killView || (this.killView = { tab: "recent", text: "", from: "", to: "", mode: "", page: 0, shown: 200, confirm: null });
+    const list = this.killList();
+    if (!list) { el("p", "vs-intro", tr("Загрузка истории…"), body); return; }
+    const arc = this.killSource();
+    if (!list.length && !v.confirm) {
       el("p", "vs-intro", tr("Здесь появятся побеждённые враги и ссылки на их заметки."), body);
       return;
     }
-    el("p", "vs-intro", tr("Последние 1000 убийств хранятся локально. Нажмите на название заметки, чтобы открыть её."), body);
+    el("p", "vs-intro", tr`Вся история хранится локально в этом хранилище и никуда не отправляется. Записей: ${list.length.toLocaleString(gameLocale())}. Нажмите на название заметки, чтобы открыть её.`, body);
+    if (arc?.lastError) el("p", "vs-tip", tr`Журнал не удалось сохранить: ${arc.lastError}. Новые записи сохранятся при следующей попытке.`, body);
+    const tabs = el("div", "vs-row vs-kill-tabs", void 0, body);
+    this.btn(tabs, tr("Последние 1000"), () => { v.tab = "recent"; v.confirm = null; this.buildMenu(); }, v.tab === "recent" ? "vs-primary" : "");
+    this.btn(tabs, tr("Вся история"), () => { v.tab = "all"; v.confirm = null; this.buildMenu(); }, v.tab === "all" ? "vs-primary" : "");
+    this.btn(tabs, tr("Экспорт JSON"), () => this.exportKills("json"));
+    this.btn(tabs, tr("Экспорт CSV"), () => this.exportKills("csv"));
+    this.btn(tabs, tr("Очистить…"), () => { v.confirm = { kind: "menu", before: "" }; this.buildMenu(); });
+    if (v.confirm) return this.killClearPanel(body, list, v);
+    const enemy = (t) => EDEF[t]?.name || t;
+    if (v.tab === "recent") {
+      const recent = list.slice(-1000).reverse();
+      this.killRows(body, recent.slice(0, v.shown), arc);
+      if (recent.length > v.shown) this.btn(body, tr`Показать ещё (${Math.min(200, recent.length - v.shown)})`, () => { v.shown += 200; this.buildMenu(); });
+      return;
+    }
+    // all-time history: search, filters, pages of 100 rows
+    const form = el("div", "vs-kill-filters", void 0, body);
+    const text = el("input", "vs-input", void 0, form); text.type = "search"; text.placeholder = tr("Враг или заметка"); text.value = v.text;
+    const from = el("input", "vs-input", void 0, form); from.type = "date"; from.value = v.from; from.title = tr("С даты");
+    const to = el("input", "vs-input", void 0, form); to.type = "date"; to.value = v.to; to.title = tr("По дату");
+    const mode = el("select", "vs-input", void 0, form);
+    for (const [val, label] of [["", tr("Все режимы")], ["story", tr("История")], ["linear", tr("Линейный путь")], ["arena", tr("Арена")]]) { const o = el("option", void 0, label, mode); o.value = val; if (v.mode === val) o.selected = true; }
+    const apply = () => { Object.assign(v, { text: text.value, from: from.value, to: to.value, mode: mode.value, page: 0 }); this.buildMenu(); };
+    text.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") apply(); };
+    for (const x of [from, to, mode]) x.onchange = apply;
+    this.btn(form, tr("Найти"), apply, "vs-primary");
+    const res = HV_KILLS.query(list, { text: v.text, from: v.from, to: v.to, mode: v.mode, page: v.page, size: 100 }, enemy);
+    if (v.page >= res.pages) v.page = res.pages - 1;
+    el("p", "vs-muted", tr`Найдено: ${res.total.toLocaleString(gameLocale())} · страница ${v.page + 1} из ${res.pages}`, body);
+    this.killRows(body, res.items, arc);
+    const nav = el("div", "vs-row", void 0, body);
+    if (v.page > 0) this.btn(nav, tr("← Новее"), () => { v.page--; this.buildMenu(); });
+    if (v.page < res.pages - 1) this.btn(nav, tr("Старее →"), () => { v.page++; this.buildMenu(); });
+  }
+  /** Rows grouped by local calendar day (newest first); entries without a reliable time under "Unknown date". */
+  killRows(body, items, arc) {
     const list = el("div", "vs-kill-log", void 0, body);
-    for (const entry of [...log].reverse()) {
-      const row = el("div", "vs-kill-row", void 0, list);
-      el("span", "vs-kill-time", fmtTime(entry.time || 0), row);
-      el("span", "vs-kill-player", entry.player || tr("Игрок"), row);
-      el("span", "vs-kill-type", EDEF[entry.type]?.name || entry.type, row);
-      if (entry.noteName) {
-        if (entry.notePath && this.opts.onOpenNote) {
-          const link = el("button", "vs-link vs-kill-note", entry.noteName, row);
-          link.title = entry.notePath;
-          link.onclick = () => { void Promise.resolve(this.opts.onOpenNote(entry.notePath)).catch((e) => console.warn("[HELLVAULT] Open note", e)); };
-        } else el("span", "vs-kill-note", entry.noteName, row);
+    const modes = { story: tr("История"), linear: tr("Линейный путь"), arena: tr("Арена") };
+    for (const g of HV_KILLS.groupByDay(items)) {
+      const head = g.day ? new Date(+g.day.slice(0, 4), +g.day.slice(5, 7) - 1, +g.day.slice(8, 10)).toLocaleDateString(gameLocale(), { weekday: "short", day: "numeric", month: "long", year: "numeric" }) : tr("Неизвестная дата");
+      el("div", "vs-kill-day", `${head} · ${g.items.length}`, list);
+      for (const entry of g.items) {
+        const row = el("div", "vs-kill-row", void 0, list);
+        if (entry.at != null) el("span", "vs-kill-clock", new Date(entry.at).toLocaleTimeString(gameLocale(), { hour: "2-digit", minute: "2-digit", second: "2-digit" }), row);
+        el("span", "vs-kill-time", tr`забег ${fmtTime(entry.time || 0)}`, row);
+        el("span", "vs-kill-player", entry.player || tr("Игрок"), row);
+        el("span", "vs-kill-type", EDEF[entry.type]?.name || entry.type, row);
+        const note = arc ? arc.resolve(entry) : { path: entry.notePath, name: entry.noteName };
+        if (note.name) {
+          if (note.path && this.opts.onOpenNote) {
+            const link = el("button", "vs-link vs-kill-note", note.name, row);
+            link.title = note.path;
+            link.onclick = () => { void Promise.resolve(this.opts.onOpenNote(note.path)).catch((e) => console.warn("[HELLVAULT] Open note", e)); };
+          } else el("span", "vs-kill-note", note.name, row);
+        }
+        if (entry.mode && modes[entry.mode]) el("span", "vs-kill-mode", modes[entry.mode], row);
       }
     }
+  }
+  killClearPanel(body, list, v) {
+    const box = el("div", "vs-kill-clear", void 0, body);
+    el("p", "vs-intro", tr("Удаляются только записи журнала убийств. Не затрагиваются: общее число убийств, достижения, сохранения, рекорды арены, статистика OBSIGAMA, история завершённых забегов и очередь синхронизации."), box);
+    if (v.confirm.kind === "menu") {
+      const row = el("div", "vs-row", void 0, box);
+      this.btn(row, tr("Вся история"), () => { v.confirm = { kind: "all", n: list.length }; this.buildMenu(); });
+      const date = el("input", "vs-input", void 0, row); date.type = "date"; date.value = v.confirm.before || "";
+      date.onkeydown = (e) => e.stopPropagation();
+      this.btn(row, tr("Всё до выбранной даты"), () => {
+        if (!date.value) return;
+        const before = new Date(+date.value.slice(0, 4), +date.value.slice(5, 7) - 1, +date.value.slice(8, 10)).getTime(); // local midnight
+        v.confirm = { kind: "before", day: date.value, before, n: list.filter((e) => e.at != null && e.at < before).length };
+        this.buildMenu();
+      });
+      this.btn(row, tr("Отмена"), () => { v.confirm = null; this.buildMenu(); });
+      return;
+    }
+    el("p", "vs-tip", v.confirm.kind === "all" ? tr`Будут удалены все ${v.confirm.n} записей журнала, включая записи без даты. Это нельзя отменить; при необходимости сначала сделайте экспорт.` : tr`Будут удалены ${v.confirm.n} записей до ${v.confirm.day}. Записи без даты останутся. Это нельзя отменить.`, box);
+    const row = el("div", "vs-row", void 0, box);
+    this.btn(row, tr`Удалить ${v.confirm.n} записей`, () => {
+      const c = v.confirm;
+      v.confirm = null;
+      Promise.resolve(this.opts.onClearKills?.(c.kind === "all" ? {} : { before: c.before })).then(() => {
+        this.killCache = null;
+        if (!this.killSource()) {
+          const keep = (this.data.progress.killLog || []).filter((e) => c.kind !== "all" && e.at != null && e.at >= c.before);
+          this.data.progress.killLog = keep;
+          try { this.opts.onSave?.(this.data); } catch {}
+        }
+        this.buildMenu();
+      }, (e) => { console.warn("[HELLVAULT] Kill log clear", e); this.buildMenu(); });
+    }, "vs-danger");
+    this.btn(row, tr("Отмена"), () => { v.confirm = null; this.buildMenu(); });
+  }
+  exportKills(format) {
+    const list = this.killList() || [];
+    const arc = this.killSource();
+    const rows = list.map((e) => { const n = arc ? arc.resolve(e) : { path: e.notePath, name: e.noteName }; return { ...e, noteName: n.name, notePath: n.path }; });
+    void Promise.resolve(this.opts.onExportKills?.(format, rows)).catch((e) => console.warn("[HELLVAULT] Kill log export", e));
   }
   menuGameOver(body) {
     el("h2", "vs-win-title", tr("ЗАБЕГ ЗАВЕРШЁН"), body);
@@ -4148,7 +4283,7 @@ function mergeData(raw) {
     d.progress.achievements = { ...r.progress.achievements || {} };
     d.progress.stats = { ...r.progress.stats || {} };
     d.progress.lore = Array.isArray(r.progress.lore) ? [...r.progress.lore] : [];
-    d.progress.killLog = Array.isArray(r.progress.killLog) ? r.progress.killLog.filter((entry) => entry && typeof entry.type === "string").slice(-1000) : [];
+    d.progress.killLog = Array.isArray(r.progress.killLog) ? r.progress.killLog.filter((entry) => entry && typeof entry.type === "string") : [];
   }
   d.settings.includedFolders = normalizeExcludedFolders(d.settings.includedFolders);
   d.settings.excludedFolders = normalizeExcludedFolders(d.settings.excludedFolders);
@@ -4198,7 +4333,11 @@ var ShardsView = class extends import_obsidian.ItemView {
       onRunEnd: (kind, run) => this.plugin.obsigama?.endRun(this.plugin.data, kind, run),
       onRunDiscarded: (mode, saved) => this.plugin.obsigama?.discardRun(this.plugin.data, mode, saved),
       onRunView: (mode, saved, startup, runId) => this.plugin.obsigama?.viewRun(mode, saved, startup, runId),
-      onExportLore: () => this.plugin.exportLore()
+      onExportLore: () => this.plugin.exportLore(),
+      onKill: (entry) => this.plugin.kills?.add(entry) || null,
+      killArchive: () => this.plugin.kills,
+      onClearKills: (o) => this.plugin.clearKills(o),
+      onExportKills: (format, rows) => this.plugin.exportKills(format, rows)
     });
   }
   applySettings(s) {
@@ -4209,6 +4348,7 @@ var ShardsView = class extends import_obsidian.ItemView {
     this.game = null;
     try { this.plugin.obsigama?.flushPartial(this.plugin.data); }
     catch (e) { console.warn("[HELLVAULT] OBSIGAMA partial progress", e); }
+    await this.plugin.kills?.flush();
     await this.plugin.flushSave();
   }
 };
@@ -4224,6 +4364,9 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
   async onload() {
     this.data = mergeData(await this.loadData());
     if (ensureRunIds(this.data)) this.requestSave();
+    // Kill history archive (Stage IV-A.5B): the old list in data.json is copied once (verified) and kept as it was.
+    this.kills = await new HV_KILLS.KillArchive(this.app.vault.adapter, this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`).open();
+    this.kills.migrateLegacy(this.data.progress.killLog).catch((e) => console.warn("[HELLVAULT] Kill log migration", e));
     for (const event of ["create", "delete"]) {
       this.registerEvent(this.app.vault.on(event, () => this.invalidateNoteIndex()));
     }
@@ -4238,6 +4381,7 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
         }
       }
       if (changed) this.requestSave();
+      void this.kills?.rename(oldPath, file.path, typeof file.basename === "string" ? file.basename : null);
       this.invalidateNoteIndex();
     }));
     setGameLanguage(this.data.settings.language);
@@ -4258,6 +4402,7 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
     catch (e) { console.warn("[HELLVAULT] OBSIGAMA partial progress", e); }
     this.obsigama?.client.destroy();
     this.obsigama = null;
+    await this.kills?.flush();
     await this.flushSave();
   }
   invalidateNoteIndex(refreshGame = true) {
@@ -4291,6 +4436,26 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
       if (status?.signedIn && typeof status.username === "string" && status.username.trim()) return "@" + status.username.trim().replace(/^@+/, "");
     } catch {}
     return tr("Игрок");
+  }
+  /** Kill log: delete entries (all, or before a local day). Saves, totals, achievements, records and OBSIGAMA data stay. */
+  async clearKills(o = {}) {
+    const n = await this.kills.clear(o);
+    const before = o.before;
+    const old = this.data.progress.killLog || [];
+    const keep = before == null ? [] : old.filter((e) => Number.isFinite(e.at) && e.at >= before || !Number.isFinite(e.at));
+    if (keep.length !== old.length) { this.data.progress.killLog = keep; await this.saveData(this.data); }
+    new import_obsidian.Notice(tr`Удалено записей журнала: ${n}`);
+    return n;
+  }
+  async exportKills(format, rows) {
+    const day = new Date().toISOString().slice(0, 10);
+    const enemy = (t) => EDEF[t]?.name || t;
+    const text = format === "csv" ? HV_KILLS.toCSV(rows, enemy) : JSON.stringify(rows.map((e) => ({ at: e.at != null ? new Date(e.at).toISOString() : null, runTimeS: e.time, enemy: enemy(e.type), type: e.type, note: e.noteName, path: e.notePath, mode: e.mode, player: e.player })), null, 1);
+    const path = (0, import_obsidian.normalizePath)(`HELLVAULT kill log ${day}.${format}`);
+    const existing = this.app.vault.getAbstractFileByPath(path);
+    if (existing instanceof import_obsidian.TFile) await this.app.vault.modify(existing, text);
+    else await this.app.vault.create(path, text);
+    new import_obsidian.Notice(tr`Журнал сохранён в «${path}» (${rows.length} записей)`);
   }
   async openNote(path) {
     const file = this.app.vault.getAbstractFileByPath(path);
