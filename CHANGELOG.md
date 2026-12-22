@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: HELLVAULT run sessions (draft, on top of OBSIGAMA SDK 0.2.1)
+## Unreleased: HELLVAULT run sessions (draft, on top of OBSIGAMA SDK 0.2.2)
 
 - A run now gets exactly one OBSIGAMA session when it really ends:
   - **Victory**: story win (first time) or linear path win.
@@ -16,6 +16,12 @@
 - Limitation: the current SDK and server session format has no outcome field, so the profile counts victory, defeat and abandoned sessions equally as runs. Telling them apart on the server needs a small protocol and schema extension (not done here; production stays unchanged).
 - Runs and play time lost earlier by SDK 0.1.x are not restored.
 - Limits: the server deduplicates keys in `ingest_log`. Schema v7 deletes none, but allows pruning after 30 days and a retention job is planned, so a result repeated after that retention (only possible after local data loss) could count twice. Losing both copies of the journal and of `obsigama-sync.json` loses unsent results.
+
+## Unreleased: OBSIGAMA SDK 0.2.2 (draft)
+
+- Update the vendored OBSIGAMA SDK from 0.2.1 to 0.2.2, copied byte-for-byte from NOMBER/ObsiGama `packages/sdk` at commit `54517dd3fc104f0ffce0ccf0a94620ef5426919a` (branch `stage-1-reliability-security`). Not published as a stable release.
+- SDK 0.2.2 fixes found in the Stage IV-A.5 audit: event keys of a repeated result no longer depend on achievements already unlocked on this device; a full-progress snapshot never includes results that belong to another account or to none yet; achievements reported by the server are applied only while that account is still signed in. Protocol, sync file and saves are unchanged.
+
 ## Unreleased: OBSIGAMA SDK 0.2.1 (draft)
 
 - Update the vendored OBSIGAMA SDK from 0.2.0 to 0.2.1, copied byte-for-byte from NOMBER/ObsiGama `packages/sdk` at commit `aa2bad34f82f86f738bb1d7e786725f548a6f0d9` (branch `stage-1-reliability-security`). SDK 0.2.1 is not published as a stable release.
