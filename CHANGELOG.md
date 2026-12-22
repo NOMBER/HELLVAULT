@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased: OBSIGAMA SDK 0.2.3 (draft)
+
+- Connecting HELLVAULT to an ObsiGama account no longer sends this device's totals to it. On a shared device account B
+  got account A's kills, deaths, best arena wave and achievements after allowing the game (reproduced on Postgres v7).
+- "Import local progress into @user" is a separate, explicit button in the settings (ObsiGama asks to confirm).
+- Existing saves, achievements, history and queues are kept; nothing is assigned to an account by guessing.
+
 ## Unreleased: OBSIGAMA SDK 0.2.2 (draft)
 
 - Update the vendored OBSIGAMA SDK from 0.2.1 to 0.2.2, copied byte-for-byte from NOMBER/ObsiGama `packages/sdk` at commit `54517dd3fc104f0ffce0ccf0a94620ef5426919a` (branch `stage-1-reliability-security`). Not published as a stable release.

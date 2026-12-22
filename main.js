@@ -38,8 +38,9 @@ var HELLVAULT_OBSIGAMA = (() => {
   var PLATFORM_READY_EVENT = "obsigama:ready";
   var PLATFORM_UNLOAD_EVENT = "obsigama:unload";
   var PROTOCOL_VERSION = 1;
-  var SDK_VERSION = "0.2.2";
+  var SDK_VERSION = "0.2.3";
   var FEATURE_BATCHED_EVENTS = "batched-events";
+  var FEATURE_LINK_CHOICES = "link-choices";
 
   // src/obsigama/sdk/manifest.ts
   var ID = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
@@ -100,6 +101,9 @@ var HELLVAULT_OBSIGAMA = (() => {
   }
 
   // src/obsigama/sdk/state.ts
+  function emptyAccount() {
+    return { stats: {}, statAt: {}, achievements: {}, best: {}, importedAt: null };
+  }
   function emptyState() {
     return {
       v: 1,
@@ -116,7 +120,8 @@ var HELLVAULT_OBSIGAMA = (() => {
       lastSyncAt: null,
       lastError: null,
       server: {},
-      ops: {}
+      ops: {},
+      accounts: {}
     };
   }
   var isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
@@ -151,6 +156,24 @@ var HELLVAULT_OBSIGAMA = (() => {
       for (const [k, v] of Object.entries(raw.ops)) if (isObj(v) && typeof v.h === "string" && finite(v.at)) s.ops[k] = { h: v.h, at: v.at };
     } else if (Array.isArray(raw.ops)) {
       for (const k of raw.ops) if (typeof k === "string") s.ops[k] = { h: "", at: 0 };
+    }
+    if (isObj(raw.accounts)) for (const [k, a] of Object.entries(raw.accounts)) {
+      if (!isObj(a)) continue;
+      const o = emptyAccount();
+      if (isObj(a.stats)) {
+        for (const [i, v] of Object.entries(a.stats)) if (finite(v) || typeof v === "string") o.stats[i] = v;
+      }
+      if (isObj(a.statAt)) {
+        for (const [i, v] of Object.entries(a.statAt)) if (finite(v)) o.statAt[i] = v;
+      }
+      if (isObj(a.achievements)) {
+        for (const [i, v] of Object.entries(a.achievements)) if (finite(v)) o.achievements[i] = v;
+      }
+      if (isObj(a.best)) {
+        for (const [i, v] of Object.entries(a.best)) if (isObj(v) && finite(v.value)) o.best[i] = { value: v.value, at: finite(v.at) ? v.at : 0 };
+      }
+      o.importedAt = finite(a.importedAt) ? a.importedAt : null;
+      s.accounts[k] = o;
     }
     return s;
   }
@@ -242,6 +265,42 @@ var HELLVAULT_OBSIGAMA = (() => {
     const achievements = {};
     for (const [k, t] of Object.entries(s.achievements)) if (since == null || t < since) achievements[k] = t;
     return Object.keys(statAt).length ? { stats, achievements, best, statAt } : { stats, achievements, best };
+  }
+  function asState(a) {
+    return a;
+  }
+  function attributeEvents(s, m, key, events) {
+    var _a;
+    const a = (_a = s.accounts)[key] ?? (_a[key] = emptyAccount());
+    for (const e of events) {
+      if (e.type === "stat") applyStat(asState(a), m, e.payload.id, e.payload.value, e.at);
+      else if (e.type === "score") applyScore(asState(a), m, e.payload.lb, e.payload.value, e.at);
+      else if (e.type === "achievement") applyAchievement(asState(a), m, e.payload.id, Number.isFinite(e.payload.unlockedAt) ? e.payload.unlockedAt : e.at);
+    }
+  }
+  function importIntoAccount(s, m, key, at) {
+    var _a;
+    const a = (_a = s.accounts)[key] ?? (_a[key] = emptyAccount());
+    for (const [id, v] of Object.entries(s.stats)) applyStat(asState(a), m, id, v, s.statAt[id] ?? at, true);
+    for (const [lb, b] of Object.entries(s.best)) applyScore(asState(a), m, lb, b.value, b.at);
+    for (const [id, t] of Object.entries(s.achievements)) applyAchievement(asState(a), m, id, t);
+    a.importedAt = at;
+  }
+  function importableCounts(s, m, key) {
+    const a = key ? s.accounts[key] : void 0;
+    let stats = 0, best = 0, achievements = 0;
+    for (const [id, v] of Object.entries(s.stats)) {
+      const def = findStat(m, id);
+      if (!def) continue;
+      const cur = a?.stats[id];
+      if (cur === void 0 || finite(v) && finite(cur) && v > cur && def.agg !== "min" || def.agg === "min" && finite(v) && finite(cur) && v < cur) stats++;
+    }
+    for (const [lb, b] of Object.entries(s.best)) if (!a?.best[lb] || a.best[lb].value !== b.value) best++;
+    for (const id of Object.keys(s.achievements)) if (a?.achievements[id] == null) achievements++;
+    return { stats, best, achievements };
+  }
+  function accountSnapshot(a, m, pending) {
+    return snapshotPayload(asState(a), m, pending);
   }
 
   // src/obsigama/sdk/queue.ts
@@ -597,6 +656,8 @@ var HELLVAULT_OBSIGAMA = (() => {
       __publicField(this, "boundApi", null);
       __publicField(this, "destroyed", false);
       __publicField(this, "busy", false);
+      /** SDK 0.2.3: what the next consent dialog is for (see LinkRequest.intent) */
+      __publicField(this, "linkIntent", "connect");
       __publicField(this, "lastStatusKey", "");
       this.manifest = opts.manifest;
       this.storage = opts.storage ?? pluginFileStorage(opts.plugin);
@@ -830,14 +891,51 @@ var HELLVAULT_OBSIGAMA = (() => {
       if (sameAccount(this.state.linkedUserId, ps) && safeBool(() => api.isLinked(this.manifest.gameId))) {
         const key = accountKeyOf(ps);
         this.adoptAccountKey(ps);
-        for (const e of this.state.queue) if (e.acct == null) e.acct = key;
+        this.assignTo(key);
         await this.persist();
         this.notifyStatus();
         await this.flush();
       } else {
+        this.linkIntent = "assign";
         await this.flush({ interactive: true });
       }
       return before - this.state.queue.filter((e) => e.acct == null).length;
+    }
+    /**
+     * SDK 0.2.3: the player's explicit "Import local progress": adds this device's local totals, best scores and
+     * achievements to the account signed in now, after OBSIGAMA's dialog names the account and what is imported.
+     * Never called by the SDK itself. Returns true when imported (false: denied, not possible, or an older hub).
+     */
+    async importLocalProgress() {
+      if (!this.state.connect || this.destroyed) return false;
+      const api = this.platform();
+      const ps = api ? safe(() => api.getStatus()) : void 0;
+      if (!api || !ps || !ps.enabled || !ps.configured || !ps.signedIn || !ps.userId) return false;
+      if (!safeBool(() => (api.features ?? []).includes(FEATURE_LINK_CHOICES))) return false;
+      const key = accountKeyOf(ps);
+      const importable = importableCounts(this.state, this.manifest, key);
+      const res = await api.requestLink({
+        gameId: this.manifest.gameId,
+        pluginId: this.manifest.pluginId,
+        name: this.manifest.name,
+        manifest: this.manifest,
+        importLocal: true,
+        unassigned: 0,
+        intent: "import",
+        importable
+      });
+      if (!res.ok || res.importLocal !== true) return false;
+      const now = safe(() => api.getStatus());
+      if (!now || accountKeyOf(now) !== key) return false;
+      this.adoptAccountKey(now);
+      this.state.linkedUserId = key;
+      this.state.linkDenied = false;
+      importIntoAccount(this.state, this.manifest, key, this.now());
+      this.state.snapshotFor = null;
+      await this.persist();
+      this.notifyStatus(true);
+      await this.flush();
+      return true;
     }
     /** Manual "Sync now" (may show OBSIGAMA's consent dialog). */
     syncNow() {
@@ -861,7 +959,7 @@ var HELLVAULT_OBSIGAMA = (() => {
       const firstLink = this.state.linkedUserId == null;
       const noAcct = this.state.queue.filter((e) => e.acct == null).length;
       const unassigned = firstLink ? 0 : noAcct;
-      const base = { pending: this.state.queue.length - unassigned, unassigned, lastSyncAt: this.state.lastSyncAt, lastError: this.state.lastError, platformName: this.platformName, username: null };
+      const base = { pending: this.state.queue.length - unassigned, unassigned, lastSyncAt: this.state.lastSyncAt, lastError: this.state.lastError, platformName: this.platformName, username: null, importable: 0, importedAt: null };
       if (!this.state.connect) return { ...base, state: "off" };
       const api = this.platform();
       if (!api) return { ...base, state: "no-platform" };
@@ -877,6 +975,11 @@ var HELLVAULT_OBSIGAMA = (() => {
       if (!ps.signedIn) return { ...base, state: "signed-out" };
       if (this.state.linkDenied) return { ...base, state: "link-denied" };
       const key = accountKeyOf(ps);
+      if (key && safeBool(() => (api.features ?? []).includes(FEATURE_LINK_CHOICES))) {
+        const c = importableCounts(this.state, this.manifest, key);
+        base.importable = c.stats + c.best + c.achievements;
+        base.importedAt = this.state.accounts[key]?.importedAt ?? null;
+      }
       base.pending = this.state.queue.filter((e) => e.acct != null && sameAccount(e.acct, ps)).length + (firstLink ? noAcct : 0);
       if (!sameAccount(this.state.linkedUserId, ps) || !safeBool(() => api.isLinked(this.manifest.gameId))) return { ...base, state: "needs-link" };
       if (this.busy) return { ...base, state: "syncing" };
@@ -931,6 +1034,7 @@ var HELLVAULT_OBSIGAMA = (() => {
     }
     // ---------- internals ----------
     async flushOnce(interactive) {
+      var _a;
       const api = this.platform();
       if (!api) return;
       const ps = safe(() => api.getStatus());
@@ -941,7 +1045,11 @@ var HELLVAULT_OBSIGAMA = (() => {
         if (!interactive) return;
         const importLocal = this.state.linkedUserId != null && !sameAccount(this.state.linkedUserId, ps);
         const unassigned = this.state.queue.filter((e) => e.acct == null).length;
-        const res = await api.requestLink({ gameId: this.manifest.gameId, pluginId: this.manifest.pluginId, name: this.manifest.name, manifest: this.manifest, importLocal, unassigned });
+        const intent = this.linkIntent;
+        this.linkIntent = "connect";
+        const choices = safeBool(() => (api.features ?? []).includes(FEATURE_LINK_CHOICES));
+        const importable = importableCounts(this.state, this.manifest, key);
+        const res = await api.requestLink({ gameId: this.manifest.gameId, pluginId: this.manifest.pluginId, name: this.manifest.name, manifest: this.manifest, importLocal, unassigned, intent, importable });
         if (!res.ok) {
           if (res.error === "denied") this.state.linkDenied = true;
           this.state.lastError = res.message ?? res.error;
@@ -953,13 +1061,19 @@ var HELLVAULT_OBSIGAMA = (() => {
         this.state.linkedUserId = key;
         this.state.linkDenied = false;
         this.state.snapshotFor = null;
-        for (const e of this.state.queue) if (e.acct == null) e.acct = key;
+        if (choices ? res.assignUnassigned === true : true) this.assignTo(key);
+        if (choices && res.importLocal === true) importIntoAccount(this.state, this.manifest, key, this.now());
       }
       this.adoptAccountKey(ps);
       if (!sameAccount(this.state.snapshotFor, ps)) {
         const at = this.now();
-        const pending = pendingDeltas(this.state.queue, key, (id) => mergeCap(findStat(this.manifest, id)), true);
-        this.state.queue = insertSnapshot(this.state.queue, { idem: newIdem(at), at, type: "snapshot", acct: key, payload: snapshotPayload(this.state, this.manifest, pending, foreignExclusions(this.state.queue, key)) });
+        const own = this.state.queue.filter((e) => e.acct === key);
+        const pending = pendingDeltas(own, key, (id) => mergeCap(findStat(this.manifest, id)));
+        const a = this.state.accounts[key];
+        const payload = a ? accountSnapshot(a, this.manifest, pending) : null;
+        if (payload && (Object.keys(payload.stats).length || Object.keys(payload.best).length || Object.keys(payload.achievements).length)) {
+          this.state.queue = insertSnapshot(this.state.queue, { idem: newIdem(at), at, type: "snapshot", acct: key, payload });
+        }
         this.state.snapshotFor = key;
       }
       this.state.queue = compact(this.state.queue, (id) => mergeCap(findStat(this.manifest, id)));
@@ -1006,6 +1120,7 @@ var HELLVAULT_OBSIGAMA = (() => {
         const sameStill = this.stillSendable(api, key);
         if (sameStill) this.state.server = { ...resp.stats };
         if (sameStill) for (const id of resp.unlocked) {
+          applyAchievement((_a = this.state.accounts)[key] ?? (_a[key] = emptyAccount()), this.manifest, id, this.now());
           if (applyAchievement(this.state, this.manifest, id, this.now())) this.emit("achievement", { id, source: "server" });
         }
         if (sameStill) for (const b of resp.badges ?? []) this.emit("badge", b);
@@ -1043,11 +1158,22 @@ var HELLVAULT_OBSIGAMA = (() => {
       if (this.state.linkedUserId === ps.userId) this.state.linkedUserId = key;
       if (this.state.snapshotFor === ps.userId) this.state.snapshotFor = key;
       for (const e of this.state.queue) if (e.acct === ps.userId) e.acct = key;
+      if (ps.userId && this.state.accounts[ps.userId] && !this.state.accounts[key]) {
+        this.state.accounts[key] = this.state.accounts[ps.userId];
+        delete this.state.accounts[ps.userId];
+      }
+    }
+    /** Unassigned results become the account's (attributed, so its snapshot carries them). */
+    assignTo(key) {
+      const ev = this.state.queue.filter((e) => e.acct == null && e.type !== "snapshot");
+      for (const e of this.state.queue) if (e.acct == null) e.acct = key;
+      if (ev.length) attributeEvents(this.state, this.manifest, key, ev);
     }
     queue(events, owner) {
       if (!events.length) return;
       const acct = owner !== void 0 ? owner : this.accountForNewEvents();
       for (const e of events) e.acct = acct;
+      if (acct != null) attributeEvents(this.state, this.manifest, acct, events);
       this.state.queue.push(...events);
       if (this.state.queue.length > ROLLUP_AT) {
         const r = relieve(this.state.queue, {
@@ -1083,7 +1209,18 @@ var HELLVAULT_OBSIGAMA = (() => {
         this.unsubPlatform = null;
         this.boundApi = api;
         if (api) {
-          this.unsubPlatform = safe(() => api.onStatusChange(() => this.onPlatformChange())) ?? null;
+          const offStatus = safe(() => api.onStatusChange(() => this.onPlatformChange())) ?? null;
+          const offGame = typeof api.registerGameSync === "function" ? safe(() => api.registerGameSync(this.syncHandle())) ?? null : null;
+          this.unsubPlatform = () => {
+            try {
+              offStatus?.();
+            } catch {
+            }
+            try {
+              offGame?.();
+            } catch {
+            }
+          };
           this.onPlatformChange();
         }
       };
@@ -1102,6 +1239,24 @@ var HELLVAULT_OBSIGAMA = (() => {
       } catch {
       }
       attach();
+    }
+    /** SDK 0.2.3: the narrow handle the hub's Library uses for this game's "Sync now" (feature `game-sync`). */
+    syncHandle() {
+      const info = () => {
+        const s = this.getStatus();
+        return { state: s.state, pending: s.pending, unassigned: s.unassigned, lastSyncAt: s.lastSyncAt, lastError: s.lastError };
+      };
+      return {
+        gameId: this.manifest.gameId,
+        pluginId: this.manifest.pluginId,
+        sdkVersion: SDK_VERSION,
+        status: info,
+        syncNow: async () => {
+          if (!this.destroyed && this.state.connect) await this.syncNow();
+          return info();
+        },
+        onStatus: (cb) => this.on("status", () => cb(info()))
+      };
     }
     /** OBSIGAMA came online / signed in / was switched back on: send what waited. */
     onPlatformChange() {
@@ -1208,16 +1363,6 @@ var HELLVAULT_OBSIGAMA = (() => {
     if (stored == null) return false;
     return stored === accountKeyOf(ps) || ps.userId != null && stored === ps.userId;
   }
-  function foreignExclusions(q, key) {
-    const ex = { since: null, stats: /* @__PURE__ */ new Set(), boards: /* @__PURE__ */ new Set() };
-    for (const e of q) {
-      if (e.type === "snapshot" || (e.acct ?? null) === key) continue;
-      ex.since = ex.since == null ? e.at : Math.min(ex.since, e.at);
-      if (e.type === "stat") ex.stats.add(e.payload.id);
-      else if (e.type === "score") ex.boards.add(e.payload.lb);
-    }
-    return ex;
-  }
   function mergeCap(d) {
     if (!d || d.agg !== "sum" && d.agg !== "count") return false;
     const cap = d.maxDelta ?? SERVER_DEFAULT_MAX_DELTA;
@@ -1261,7 +1406,11 @@ var HELLVAULT_OBSIGAMA = (() => {
       unassigned: (n) => `${n} not assigned to an account`,
       assignName: "Results not assigned to an account",
       assignDesc: (n, u, p) => `${n} result(s) on this device belong to no ${p} account yet (played while sync was off, while signed out, or while another account was signed in). They are kept here until you choose.${u ? ` Add them to @${u}?` : ` Sign in to ${p} to add them to your account.`}`,
-      assignBtn: (u) => u ? `Add to @${u}` : "Add to my account"
+      assignBtn: (u) => u ? `Add to @${u}` : "Add to my account",
+      importName: "Local progress on this device",
+      importDesc: (n, u, p) => `This device has ${n} stat(s), best score(s) or achievement(s) that are not in @${u} on ${p} (for example played before connecting, or by another account). Connecting does not import them. Import them into @${u}? ${p} asks you to confirm.`,
+      importBtn: (u) => `Import into @${u}`,
+      importedAt: (d) => `Imported ${d}.`
     },
     ru: {
       name: (p) => `\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043A ${p}`,
@@ -1288,7 +1437,11 @@ var HELLVAULT_OBSIGAMA = (() => {
       unassigned: (n) => `\u0431\u0435\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430: ${n}`,
       assignName: "\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442\u044B \u0431\u0435\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430",
       assignDesc: (n, u, p) => `\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442\u043E\u0432 \u043D\u0430 \u044D\u0442\u043E\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0435, \u0435\u0449\u0451 \u043D\u0435 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D\u043D\u044B\u0445 \u043A \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0443 ${p}: ${n} (\u0441\u044B\u0433\u0440\u0430\u043D\u044B \u043F\u0440\u0438 \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u043D\u043E\u0439 \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u0438, \u0431\u0435\u0437 \u0432\u0445\u043E\u0434\u0430 \u0438\u043B\u0438 \u043F\u043E\u0434 \u0434\u0440\u0443\u0433\u0438\u043C \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u043E\u043C). \u041E\u043D\u0438 \u0445\u0440\u0430\u043D\u044F\u0442\u0441\u044F \u0437\u0434\u0435\u0441\u044C, \u043F\u043E\u043A\u0430 \u0432\u044B \u043D\u0435 \u0440\u0435\u0448\u0438\u0442\u0435.${u ? ` \u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0438\u0445 \u0432 @${u}?` : ` \u0412\u043E\u0439\u0434\u0438\u0442\u0435 \u0432 ${p}, \u0447\u0442\u043E\u0431\u044B \u0434\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0438\u0445 \u0432 \u0441\u0432\u043E\u0439 \u0430\u043A\u043A\u0430\u0443\u043D\u0442.`}`,
-      assignBtn: (u) => u ? `\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0432 @${u}` : "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0432 \u043C\u043E\u0439 \u0430\u043A\u043A\u0430\u0443\u043D\u0442"
+      assignBtn: (u) => u ? `\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0432 @${u}` : "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0432 \u043C\u043E\u0439 \u0430\u043A\u043A\u0430\u0443\u043D\u0442",
+      importName: "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u043D\u0430 \u044D\u0442\u043E\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0435",
+      importDesc: (n, u, p) => `\u041D\u0430 \u044D\u0442\u043E\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0435 \u0435\u0441\u0442\u044C \u0441\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430, \u0440\u0435\u043A\u043E\u0440\u0434\u044B \u0438\u043B\u0438 \u0434\u043E\u0441\u0442\u0438\u0436\u0435\u043D\u0438\u044F (${n}), \u043A\u043E\u0442\u043E\u0440\u044B\u0445 \u043D\u0435\u0442 \u0432 @${u} \u0432 ${p} (\u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440, \u0441\u044B\u0433\u0440\u0430\u043D\u043D\u044B\u0435 \u0434\u043E \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u0438\u043B\u0438 \u0434\u0440\u0443\u0433\u0438\u043C \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u043E\u043C). \u041F\u0440\u0438 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0438 \u043E\u043D\u0438 \u043D\u0435 \u043F\u0435\u0440\u0435\u043D\u043E\u0441\u044F\u0442\u0441\u044F. \u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0438\u0445 \u0432 @${u}? ${p} \u043F\u043E\u043F\u0440\u043E\u0441\u0438\u0442 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C.`,
+      importBtn: (u) => `\u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0432 @${u}`,
+      importedAt: (d) => `\u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u043D\u043E ${d}.`
     }
   };
   function statusText(s, lang = "en") {
@@ -1334,6 +1487,14 @@ var HELLVAULT_OBSIGAMA = (() => {
         void client.assignUnassigned();
       });
     });
+    const importRow = new Setting2(containerEl);
+    importRow.setName(t.importName);
+    importRow.addButton((b) => {
+      b.setButtonText(t.importBtn(""));
+      b.onClick(() => {
+        void client.importLocalProgress();
+      });
+    });
     const render = (s) => {
       statusRow.setDesc(statusText(s, opts.lang));
       const show = s.unassigned > 0 && s.state !== "off";
@@ -1344,6 +1505,14 @@ var HELLVAULT_OBSIGAMA = (() => {
       if (btn) {
         btn.textContent = t.assignBtn(who);
         btn.disabled = !who;
+      }
+      const canImport = s.importable > 0 && !!who && (s.state === "synced" || s.state === "pending" || s.state === "needs-link" || s.state === "error");
+      if (importRow.settingEl) importRow.settingEl.hidden = !canImport;
+      importRow.setDesc(canImport ? t.importDesc(s.importable, who, p) : s.importedAt ? t.importedAt(new Date(s.importedAt).toLocaleString(opts.lang ?? "en")) : "");
+      const ib = importRow.settingEl?.querySelector("button");
+      if (ib) {
+        ib.textContent = t.importBtn(who ?? "");
+        ib.disabled = !canImport;
       }
     };
     render(client.getStatus());
