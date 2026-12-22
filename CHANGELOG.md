@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased: complete kill history and finalization fixes (draft, Stage IV-A.5)
+
+- **Kill history without a limit.** Every kill (type, note, player, mode, run time, date) is kept in an archive in the plugin folder (`kills/`, monthly files of at most 5,000 entries, each with a `.bak` copy). The old in-save list (`killLog`, capped earlier) is moved there once on first start: copied, read back and verified before anything else; the save is not shortened.
+- **Kill log screen:** "Recent" (200 at a time, up to 1,000) and "All time" with search by note, date range, mode filter and pages of 100; grouped by day (local time; entries without a date last). Export to JSON or CSV (a note in the vault root). Clearing: everything or entries older than a date; only the kill log is cleared — achievements, statistics and OBSIGAMA data stay. Renaming a note updates its entries.
+- "Reset all progress" no longer clears the kill history (it has its own clear button); this is deliberate so a reset cannot silently drop the archive.
+- A damaged archive file whose both copies are unreadable is marked and never overwritten; other months keep working.
+- Performance (headless, in-memory disk): 100,000 kills — open 216 ms, search 17 ms, saving one new kill 9 ms; the screen renders at most 200 rows (recent) or 100 (one page).
+- **C1:** if the run journal cannot be written, the frozen result is kept and only the journal write is retried; the run is never recomputed and nothing is sent before the write succeeded.
+- **C2:** best values and one-time flags are reported per account: progress made under one account is no longer credited to the next account that plays on this device.
+
 ## Unreleased: HELLVAULT run sessions (draft, on top of OBSIGAMA SDK 0.2.2)
 
 - A run now gets exactly one OBSIGAMA session when it really ends:
