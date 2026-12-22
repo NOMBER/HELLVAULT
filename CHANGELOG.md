@@ -1,8 +1,13 @@
 # Changelog
 
+## Unreleased: OBSIGAMA SDK 0.2.2 (draft)
+
+- Update the vendored OBSIGAMA SDK from 0.2.1 to 0.2.2, copied byte-for-byte from NOMBER/ObsiGama `packages/sdk` at commit `54517dd3fc104f0ffce0ccf0a94620ef5426919a` (branch `stage-1-reliability-security`). Not published as a stable release.
+- SDK 0.2.2 fixes found in the Stage IV-A.5 audit: event keys of a repeated result no longer depend on achievements already unlocked on this device; a full-progress snapshot never includes results that belong to another account or to none yet; achievements reported by the server are applied only while that account is still signed in. Protocol, sync file and saves are unchanged.
+
 ## Unreleased: OBSIGAMA SDK 0.2.1 (draft)
 
-- Update the vendored OBSIGAMA SDK from 0.2.0 to 0.2.1, copied byte-for-byte from NOMBER/ObsiGama `packages/sdk` at commit `aa2bad34f82f86f738bb1d7e786725f548a6f0d9` (branch `stage-1-reliability-security`). SDK 0.2.1 is not published as a stable release.
+- Update the vendored OBSIGAMA SDK from 0.2.0 to 0.2.1, copied byte-for-byte from NOMBER/ObsiGama `packages/sdk` at commit `54517dd3fc104f0ffce0ccf0a94620ef5426919a` (branch `stage-1-reliability-security`). SDK 0.2.1 is not published as a stable release.
 - SDK 0.2.1 adds optional reliable operations (`endRun({ opId })`): a repeated call never adds a second set of results, a failed write of `obsigama-sync.json` is reported instead of hidden, and nothing is sent before it is written. Without `opId` it behaves as 0.2.0; the game code of this update does not change.
 - The sync file gets a new `ops` field; files of SDK 0.2.0 load as is. Saves are not changed.
 

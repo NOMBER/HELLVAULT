@@ -38,7 +38,7 @@ var HELLVAULT_OBSIGAMA = (() => {
   var PLATFORM_READY_EVENT = "obsigama:ready";
   var PLATFORM_UNLOAD_EVENT = "obsigama:unload";
   var PROTOCOL_VERSION = 1;
-  var SDK_VERSION = "0.2.1";
+  var SDK_VERSION = "0.2.2";
   var FEATURE_BATCHED_EVENTS = "batched-events";
 
   // src/obsigama/sdk/manifest.ts
@@ -223,18 +223,25 @@ var HELLVAULT_OBSIGAMA = (() => {
     }
     return fresh;
   }
-  function snapshotPayload(s, m, pending = {}) {
+  function snapshotPayload(s, m, pending = {}, ex) {
+    const since = ex?.since ?? null;
     const best = {};
-    for (const [k, v] of Object.entries(s.best)) best[k] = v.value;
+    for (const [k, v] of Object.entries(s.best)) {
+      if (ex && (ex.boards.has(k) || since != null && v.at >= since)) continue;
+      best[k] = v.value;
+    }
     const stats = {};
     const statAt = {};
     for (const [k, v] of Object.entries(s.stats)) {
       const def = m ? findStat(m, k) : void 0;
       if (def && (def.agg === "sum" || def.agg === "count") && finite(v)) stats[k] = Math.max(0, v - (pending[k] ?? 0));
+      else if (ex?.stats.has(k)) continue;
       else stats[k] = v;
       if (s.statAt[k] != null) statAt[k] = s.statAt[k];
     }
-    return Object.keys(statAt).length ? { stats, achievements: { ...s.achievements }, best, statAt } : { stats, achievements: { ...s.achievements }, best };
+    const achievements = {};
+    for (const [k, t] of Object.entries(s.achievements)) if (since == null || t < since) achievements[k] = t;
+    return Object.keys(statAt).length ? { stats, achievements, best, statAt } : { stats, achievements, best };
   }
 
   // src/obsigama/sdk/queue.ts
@@ -390,11 +397,11 @@ var HELLVAULT_OBSIGAMA = (() => {
     }
     return { queue: out, lost };
   }
-  function pendingDeltas(q, acct, cap = () => false) {
+  function pendingDeltas(q, acct, cap = () => false, allAccounts = false) {
     const out = {};
     for (const e of q) {
       if (e.type !== "stat" || typeof e.payload.value !== "number") continue;
-      if ((e.acct ?? null) !== null && e.acct !== acct) continue;
+      if (!allAccounts && (e.acct ?? null) !== null && e.acct !== acct) continue;
       let v = e.payload.value;
       if (e.mode === "split" && e.total) {
         const c = cap(e.payload.id);
@@ -689,16 +696,19 @@ var HELLVAULT_OBSIGAMA = (() => {
           const key = () => op ? `${op}#${n++}` : newIdem(at);
           ev.push({ idem: key(), at, type: "session", payload: { durationMs: dur } });
           for (const [id, v] of stats) {
-            if (applyStat(this.state, this.manifest, id, v, at)) ev.push({ idem: key(), at, type: "stat", payload: { id, value: v } });
+            const k = key();
+            if (applyStat(this.state, this.manifest, id, v, at)) ev.push({ idem: k, at, type: "stat", payload: { id, value: v } });
             else this.log(`[OBSIGAMA SDK] unknown or invalid stat "${id}"`);
           }
           for (const [lb, v] of scores) {
-            if (applyScore(this.state, this.manifest, lb, v, at) !== "invalid") ev.push({ idem: key(), at, type: "score", payload: { lb, value: v } });
+            const k = key();
+            if (applyScore(this.state, this.manifest, lb, v, at) !== "invalid") ev.push({ idem: k, at, type: "score", payload: { lb, value: v } });
             else this.log(`[OBSIGAMA SDK] invalid score for "${lb}"`);
           }
           for (const id of achs) {
+            const k = key();
             if (applyAchievement(this.state, this.manifest, id, at)) {
-              ev.push({ idem: key(), at, type: "achievement", payload: { id, unlockedAt: at } });
+              ev.push({ idem: k, at, type: "achievement", payload: { id, unlockedAt: at } });
               this.emit("achievement", { id, source: "local" });
             }
           }
@@ -948,8 +958,8 @@ var HELLVAULT_OBSIGAMA = (() => {
       this.adoptAccountKey(ps);
       if (!sameAccount(this.state.snapshotFor, ps)) {
         const at = this.now();
-        const pending = pendingDeltas(this.state.queue, key, (id) => mergeCap(findStat(this.manifest, id)));
-        this.state.queue = insertSnapshot(this.state.queue, { idem: newIdem(at), at, type: "snapshot", acct: key, payload: snapshotPayload(this.state, this.manifest, pending) });
+        const pending = pendingDeltas(this.state.queue, key, (id) => mergeCap(findStat(this.manifest, id)), true);
+        this.state.queue = insertSnapshot(this.state.queue, { idem: newIdem(at), at, type: "snapshot", acct: key, payload: snapshotPayload(this.state, this.manifest, pending, foreignExclusions(this.state.queue, key)) });
         this.state.snapshotFor = key;
       }
       this.state.queue = compact(this.state.queue, (id) => mergeCap(findStat(this.manifest, id)));
@@ -995,7 +1005,7 @@ var HELLVAULT_OBSIGAMA = (() => {
         this.state.lastSyncAt = this.now();
         const sameStill = this.stillSendable(api, key);
         if (sameStill) this.state.server = { ...resp.stats };
-        for (const id of resp.unlocked) {
+        if (sameStill) for (const id of resp.unlocked) {
           if (applyAchievement(this.state, this.manifest, id, this.now())) this.emit("achievement", { id, source: "server" });
         }
         if (sameStill) for (const b of resp.badges ?? []) this.emit("badge", b);
@@ -1197,6 +1207,16 @@ var HELLVAULT_OBSIGAMA = (() => {
   function sameAccount(stored, ps) {
     if (stored == null) return false;
     return stored === accountKeyOf(ps) || ps.userId != null && stored === ps.userId;
+  }
+  function foreignExclusions(q, key) {
+    const ex = { since: null, stats: /* @__PURE__ */ new Set(), boards: /* @__PURE__ */ new Set() };
+    for (const e of q) {
+      if (e.type === "snapshot" || (e.acct ?? null) === key) continue;
+      ex.since = ex.since == null ? e.at : Math.min(ex.since, e.at);
+      if (e.type === "stat") ex.stats.add(e.payload.id);
+      else if (e.type === "score") ex.boards.add(e.payload.lb);
+    }
+    return ex;
   }
   function mergeCap(d) {
     if (!d || d.agg !== "sum" && d.agg !== "count") return false;
