@@ -496,3 +496,84 @@ test("game hooks pass the stable run id", () => {
   assert.match(src, /onRunEnd\?\.\("story", \{[^}]*runId: this\.run\.runId \}\)/);
   assert.match(src, /if \(ensureRunIds\(this\.data\)\) this\.requestSave\(\);/);
 });
+
+test("C1: journal write fails, A -> B, the journal recovers: the frozen result keeps owner A, op id, time and stats", async () => {
+  const hub = fakeHub(); const v = fakeVault(); const d = data();
+  const b = await boot(v, hub, d);
+  await b.client.setConnect(true); await settle();
+  b.viewRun("story", null, false, "c1x"); b.recordActiveTime(30); b.flushActiveTime(); await settle();
+  d.progress.stats.kills = (d.progress.stats.kills || 0) + 4;
+  v.faults.fail = /obsigama-runs\.json/;
+  assert.equal(await b.endRun(d, "story", { kills: 4, time: 30, runId: "c1x" }), false);
+  await settle();
+  const frozen = JSON.parse(JSON.stringify(b.runRecords().c1x.payload));
+  assert.equal(frozen.acct, A);
+  assert.equal(hub.server.sessions.length, 0, "nothing sent before the journal is on disk");
+  assert.equal(S(b), "[]", "nothing handed to the SDK either");
+  assert.equal(b.runRecords().c1x.error, "journal-save-failed");
+  // B signs in and plays; global statistics change between the attempts; the journal keeps failing for a while
+  hub.as(B); await settle(); await hub.api.requestLink({ gameId: "hellvault" });
+  d.progress.stats.kills += 50;
+  for (let i = 0; i < 3; i++) { b.flushPartial(d); await settle(30); }
+  await b.endRun(d, "story", { kills: 9, time: 99, runId: "c1x" }); await settle(); // a second finalization: refused
+  assert.equal(hub.server.sessions.length, 0);
+  v.faults.fail = null;
+  b.flushPartial(d); await settle(100);
+  const p = b.runRecords().c1x.payload;
+  assert.equal(JSON.stringify(p), JSON.stringify(frozen), "the same payload: owner, op id, time, stats unchanged");
+  assert.equal(b.runRecords().c1x.state, "final");
+  await b.client.syncNow(); await settle(80);
+  assert.equal(hub.server.sessions.filter((s) => s.acct === B).length, 0, "B never gets A's result");
+  hub.as(A); await settle(); await b.client.syncNow(); await settle(80);
+  assert.equal(JSON.stringify(hub.server.sessions.map((s) => [s.acct, s.ms, s.idem])), JSON.stringify([[A, 30000, "hv:c1x:final#0"]]));
+  const killsA = hub.server.stats.filter((s) => s.acct === A && s.id === "kills").reduce((a, s) => a + s.value, 0);
+  assert.equal(killsA, 4, "A gets the 4 kills of the run, not B's 50");
+  b.client.destroy();
+});
+
+test("C1: the journal fails, the app closes before any retry: nothing was sent, the saved run is finished again once", async () => {
+  const v = fakeVault(); const d = data();
+  const b = await boot(v, null, d);
+  b.viewRun("linear", null, false, "c1y"); b.recordActiveTime(15); b.flushActiveTime(); await settle();
+  v.faults.fail = /obsigama-runs\.json/;
+  await b.endRun(d, "linear", { kills: 1, time: 15, runId: "c1y" }); await settle();
+  assert.equal(S(b), "[]");
+  b.client.destroy();
+  v.faults.fail = null;
+  const r = await restart(v, null, d); await r.b.recovery;
+  assert.equal(S(r.b), "[]", "no payload on disk: nothing recovered, nothing invented");
+  r.b.viewRun("linear", saved("c1y", "linear", 15), false, "c1y");
+  await r.b.endRun(d, "linear", { kills: 1, time: 15, runId: "c1y" }); await settle();
+  assert.equal(sessions(r.b).length, 1);
+  r.b.client.destroy();
+});
+
+test("C2: records, zones, items, lore pages and flags A reached on this device never go to B with B's runs", async () => {
+  const hub = fakeHub(); const v = fakeVault(); const d = data();
+  const b = await boot(v, hub, d);
+  await b.client.setConnect(true); await settle();
+  // A plays: boss, shotgun, 5 zones, 6 lore pages, arena wave 10
+  b.viewRun("arena", null, false, "a1"); b.recordActiveTime(10);
+  Object.assign(d.progress.stats, { kills: 7, k_boss: 1, got_shotgun: 1, max_zones: 5, max_shards: 3 });
+  d.progress.lore.push("d1", "d2", "d3", "d4", "d5", "d6");
+  d.records.push({ wave: 10, kills: 7, time: 10 });
+  await b.endRun(d, "arena", { kills: 7, time: 10, completedWave: 10, runId: "a1" }); await settle(80);
+  const of = (acct, id) => hub.server.stats.filter((s) => s.acct === acct && s.id === id).map((s) => s.value);
+  assert.deepEqual([...of(A, "k_boss"), ...of(A, "max_zones"), ...of(A, "lore_pages"), ...of(A, "best_arena_wave")], [1, 5, 6, 10]);
+  // B signs in, allows the game and plays a short run (2 kills) plus an unfinished one
+  hub.as(B); await settle(); await hub.api.requestLink({ gameId: "hellvault" });
+  b.viewRun("linear", null, false, "b1"); b.recordActiveTime(5);
+  d.progress.stats.kills += 2; d.progress.stats.linear_wins = 1;
+  await b.endRun(d, "linear", { kills: 2, time: 5, runId: "b1" }); await settle(80);
+  b.viewRun("story", null, false, "b2"); b.recordActiveTime(3); d.progress.stats.kills += 1;
+  b.flushPartial(d); await b.client.syncNow(); await settle(80);
+  const bIds = [...new Set(hub.server.stats.filter((s) => s.acct === B).map((s) => s.id))].sort();
+  for (const id of ["k_boss", "got_shotgun", "max_zones", "max_shards", "lore_pages", "best_arena_wave"]) assert.ok(!bIds.includes(id), `B got A's ${id}`);
+  assert.equal(of(B, "kills").reduce((a, x) => a + x, 0), 3, "only the 3 kills B made");
+  // B reaching a record itself is sent to B
+  b.viewRun("arena", null, false, "b3"); b.recordActiveTime(4);
+  d.records.push({ wave: 12, kills: 3, time: 4 }); d.progress.stats.kills += 3;
+  await b.endRun(d, "arena", { kills: 3, time: 4, completedWave: 12, runId: "b3" }); await settle(80);
+  assert.deepEqual(of(B, "best_arena_wave"), [12]);
+  b.client.destroy();
+});

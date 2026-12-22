@@ -1748,6 +1748,9 @@ var HELLVAULT_OBSIGAMA = (() => {
   var DEFS = manifest.stats;
   var SUM = DEFS.filter((s) => (s.agg === "sum" || s.agg === "count") && !["runs", "playtime_ms", "arena_runs"].includes(s.id)).map((s) => s.id);
   var MAXS = DEFS.filter((s) => s.agg === "max" && !["lore_pages", "best_arena_wave"].includes(s.id)).map((s) => ({ id: s.id, max: s.max ?? Infinity }));
+  function baseline(d) {
+    return { ...d.progress.stats, lore_pages: pages(d), best_arena_wave: bestWave(d) };
+  }
   var MODES = ["story", "linear", "arena"];
   var MAX_FINAL_ENTRIES = 50;
   var LINKED_STATES = /* @__PURE__ */ new Set(["synced", "pending", "syncing", "error"]);
@@ -1777,6 +1780,9 @@ var HELLVAULT_OBSIGAMA = (() => {
       __publicField(this, "client");
       /** progress.stats at the moment of the last report; deltas are computed against it */
       __publicField(this, "base", {});
+      /** runs whose frozen payload is in memory but not yet in a confirmed journal write (Stage IV-A.5C) */
+      __publicField(this, "unjournaled", /* @__PURE__ */ new Set());
+      __publicField(this, "retryJournal", /* @__PURE__ */ new Set());
       /** Active simulation time not yet reported to the SDK, in milliseconds. */
       __publicField(this, "activeMs", 0);
       __publicField(this, "plugin", null);
@@ -1835,19 +1841,27 @@ var HELLVAULT_OBSIGAMA = (() => {
     rebase(d) {
       this.flushActiveTime();
       this.data = d;
-      this.base = { ...d.progress.stats };
+      this.base = baseline(d);
       this.activeMs = 0;
     }
+    /**
+     * What the current sync context earned since its baseline (Stage IV-A.5C): sums as deltas, and maxima / flags
+     * (records, zones, items, lore pages, best wave) only when they rose while this context played. The device-wide
+     * values of earlier play (another account, or before the link) are never sent as this account's: they reach an account
+     * only through the backfill the player allowed (importTotals + the SDK snapshot after the consent dialog).
+     */
     collect(d) {
       this.data = d;
-      const s = d.progress.stats;
-      const out = { lore_pages: pages(d), best_arena_wave: bestWave(d) };
+      const now = baseline(d);
+      const out = {};
       for (const id of SUM) {
-        const delta = (s[id] || 0) - (this.base[id] || 0);
+        const delta = (now[id] || 0) - (this.base[id] || 0);
         if (delta > 0) out[id] = delta;
       }
-      for (const { id, max } of MAXS) if (s[id]) out[id] = Math.min(s[id], max);
-      this.base = { ...s };
+      for (const { id, max } of [...MAXS, { id: "lore_pages", max: 12 }, { id: "best_arena_wave", max: 1e3 }]) {
+        if ((now[id] || 0) > (this.base[id] || 0)) out[id] = Math.min(now[id], max);
+      }
+      this.base = now;
       return out;
     }
     // ---------- Sync context: which account new events are bound to ----------
@@ -1894,7 +1908,7 @@ var HELLVAULT_OBSIGAMA = (() => {
       const next = this.contextNow();
       if (next === this.ctx) return;
       this.activeMs = 0;
-      if (this.data) this.base = { ...this.data.progress.stats };
+      if (this.data) this.base = baseline(this.data);
       this.ctx = next;
       if (this.currentRun && this.log.runs[this.currentRun]) this.log.runs[this.currentRun].ctx = next;
     }
@@ -1968,7 +1982,10 @@ var HELLVAULT_OBSIGAMA = (() => {
       if (!store) return Promise.reject(new Error("no run record storage"));
       this.prune();
       const copy = JSON.parse(JSON.stringify(this.log));
-      const write = this.logWrites.then(() => store.save(copy));
+      const inCopy = [...this.unjournaled].filter((id) => copy.runs[id]?.state === "pending" && copy.runs[id]?.payload);
+      const write = this.logWrites.then(() => store.save(copy)).then(() => {
+        for (const id of inCopy) this.unjournaled.delete(id);
+      });
       this.logWrites = write.then(() => {
         this.lastRunLogError = null;
       }, (e) => this.reportRunLogError(e));
@@ -2030,7 +2047,6 @@ var HELLVAULT_OBSIGAMA = (() => {
       for (const [c, ms] of Object.entries(e.ms)) if (c !== ctx && ms > 0) keep[c] = Math.round(ms);
       const rest = keptMs - Object.values(keep).reduce((a, b) => a + b, 0);
       if (rest > 0) keep.unattributed = rest;
-      const baseBefore = { ...this.base };
       const stats = { ...d ? this.collect(d) : {}, ...extra.stats ?? {} };
       const payload = {
         v: 1,
@@ -2052,17 +2068,24 @@ var HELLVAULT_OBSIGAMA = (() => {
       e.durationMs = durationMs;
       e.keptMs = keptMs;
       e.at = Date.now();
+      this.unjournaled.add(runId);
+      return this.journalThenComplete(runId);
+    }
+    /** Writes the journal holding the frozen payload of `runId`, then hands it to the SDK. Retried on write errors. */
+    async journalThenComplete(runId) {
+      if (!this.unjournaled.has(runId)) return this.complete(runId);
       try {
         await this.saveRunLog();
       } catch {
-        e.state = "open";
-        delete e.payload;
-        delete e.op;
-        delete e.outcome;
-        delete e.durationMs;
-        delete e.keptMs;
-        this.base = baseBefore;
-        this.retry.push(() => this.finalize(runId, mode, outcome, totalMs, extra, d).then(() => void 0));
+        const e = this.log.runs[runId];
+        if (e) e.error = "journal-save-failed";
+        if (!this.retryJournal.has(runId)) {
+          this.retryJournal.add(runId);
+          this.retry.push(() => {
+            this.retryJournal.delete(runId);
+            return this.journalThenComplete(runId).then(() => void 0);
+          });
+        }
         this.notice("HELLVAULT: \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0437\u0430\u043F\u0438\u0441\u044C \u0437\u0430\u0431\u0435\u0433\u0430 \u0434\u043B\u044F OBSIGAMA. \u0417\u0430\u0431\u0435\u0433 \u0431\u0443\u0434\u0435\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D \u043F\u043E\u0441\u043B\u0435 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0433\u043E \u0443\u0441\u043F\u0435\u0448\u043D\u043E\u0433\u043E \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F.");
         return false;
       }
@@ -2073,6 +2096,8 @@ var HELLVAULT_OBSIGAMA = (() => {
       const e = this.log.runs[runId];
       const p = e?.payload;
       if (!e || e.state !== "pending" || !p) return false;
+      if (this.unjournaled.has(runId)) return false;
+      if (e.error === "journal-save-failed") delete e.error;
       const r = await this.client.endRun({ opId: p.opId, at: p.at, acct: p.acct, durationMs: p.durationMs, stats: p.stats, scores: p.scores });
       if (e.state !== "pending") return false;
       if (r.saved) {

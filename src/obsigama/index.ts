@@ -17,6 +17,11 @@ const SUM = DEFS.filter((s) => (s.agg === "sum" || s.agg === "count") && !["runs
 /** flags and per-run maxima, sent as values, clamped to the manifest max (k_boss is incremented per boss kill) */
 const MAXS = DEFS.filter((s) => s.agg === "max" && !["lore_pages", "best_arena_wave"].includes(s.id)).map((s) => ({ id: s.id, max: s.max ?? Infinity }));
 
+/** Per-context baseline of the counters collect() compares against: game stats plus derived lore pages and best wave. */
+function baseline(d: HellvaultData): Record<string, number> {
+  return { ...d.progress.stats, lore_pages: pages(d), best_arena_wave: bestWave(d) };
+}
+
 /** Shapes from HELLVAULT src/game/types.ts (only what we use). */
 interface ArenaRecord { wave: number; kills: number; time: number }
 /** A saved run as stored in data.runs[mode] (only the fields used here). */
@@ -113,6 +118,9 @@ export class HellvaultObsigama {
   client!: SClient;
   /** progress.stats at the moment of the last report; deltas are computed against it */
   private base: Record<string, number> = {};
+  /** runs whose frozen payload is in memory but not yet in a confirmed journal write (Stage IV-A.5C) */
+  private unjournaled = new Set<string>();
+  private retryJournal = new Set<string>();
   /** Active simulation time not yet reported to the SDK, in milliseconds. */
   private activeMs = 0;
   private plugin: Plugin | null = null;
@@ -173,20 +181,28 @@ export class HellvaultObsigama {
   rebase(d: HellvaultData): void {
     this.flushActiveTime();
     this.data = d;
-    this.base = { ...d.progress.stats };
+    this.base = baseline(d);
     this.activeMs = 0;
   }
 
+  /**
+   * What the current sync context earned since its baseline (Stage IV-A.5C): sums as deltas, and maxima / flags
+   * (records, zones, items, lore pages, best wave) only when they rose while this context played. The device-wide
+   * values of earlier play (another account, or before the link) are never sent as this account's: they reach an account
+   * only through the backfill the player allowed (importTotals + the SDK snapshot after the consent dialog).
+   */
   private collect(d: HellvaultData): Record<string, number> {
     this.data = d;
-    const s = d.progress.stats;
-    const out: Record<string, number> = { lore_pages: pages(d), best_arena_wave: bestWave(d) };
+    const now = baseline(d);
+    const out: Record<string, number> = {};
     for (const id of SUM) {
-      const delta = (s[id] || 0) - (this.base[id] || 0);
+      const delta = (now[id] || 0) - (this.base[id] || 0);
       if (delta > 0) out[id] = delta;
     }
-    for (const { id, max } of MAXS) if (s[id]) out[id] = Math.min(s[id], max);
-    this.base = { ...s };
+    for (const { id, max } of [...MAXS, { id: "lore_pages", max: 12 }, { id: "best_arena_wave", max: 1000 }]) {
+      if ((now[id] || 0) > (this.base[id] || 0)) out[id] = Math.min(now[id], max);
+    }
+    this.base = now;
     return out;
   }
 
@@ -227,7 +243,7 @@ export class HellvaultObsigama {
     // Unreported active time and stat deltas of the previous context would be bound to the new one: keep them out of
     // OBSIGAMA (the game keeps its own progress; the run keeps the time in the previous context's bucket).
     this.activeMs = 0;
-    if (this.data) this.base = { ...this.data.progress.stats };
+    if (this.data) this.base = baseline(this.data);
     this.ctx = next;
     if (this.currentRun && this.log.runs[this.currentRun]) this.log.runs[this.currentRun].ctx = next;
   }
@@ -309,7 +325,9 @@ export class HellvaultObsigama {
     if (!store) return Promise.reject(new Error("no run record storage"));
     this.prune();
     const copy = JSON.parse(JSON.stringify(this.log)) as RunLog;
-    const write = this.logWrites.then(() => store.save(copy));
+    // pending payloads contained in this copy are durable once it is written
+    const inCopy = [...this.unjournaled].filter((id) => copy.runs[id]?.state === "pending" && copy.runs[id]?.payload);
+    const write = this.logWrites.then(() => store.save(copy)).then(() => { for (const id of inCopy) this.unjournaled.delete(id); });
     this.logWrites = write.then(() => { this.lastRunLogError = null; }, (e) => this.reportRunLogError(e));
     return write;
   }
@@ -367,7 +385,6 @@ export class HellvaultObsigama {
     for (const [c, ms] of Object.entries(e.ms)) if (c !== ctx && ms > 0) keep[c] = Math.round(ms);
     const rest = keptMs - Object.values(keep).reduce((a, b) => a + b, 0);
     if (rest > 0) keep.unattributed = rest;
-    const baseBefore = { ...this.base };
     const stats: Record<string, number> = { ...(d ? this.collect(d) : {}), ...(extra.stats ?? {}) };
     const payload: FinalPayload = {
       v: 1, runId, opId: opIdFor(runId), mode, outcome, durationMs,
@@ -380,14 +397,25 @@ export class HellvaultObsigama {
     e.durationMs = durationMs;
     e.keptMs = keptMs;
     e.at = Date.now();
+    // Stage IV-A.5C: from here on the result is frozen. If the journal cannot be written, the SAME payload (owner,
+    // time, stats, op id) stays in memory and only its write is retried; it is never recomputed, and nothing is handed
+    // to the SDK (so nothing is sent) before the journal holding it is on disk.
+    this.unjournaled.add(runId);
+    return this.journalThenComplete(runId);
+  }
+
+  /** Writes the journal holding the frozen payload of `runId`, then hands it to the SDK. Retried on write errors. */
+  private async journalThenComplete(runId: string): Promise<boolean> {
+    if (!this.unjournaled.has(runId)) return this.complete(runId);
     try {
       await this.saveRunLog();
     } catch {
-      // not finalized: the session is not lost and not sent without a durable record
-      e.state = "open";
-      delete e.payload; delete e.op; delete e.outcome; delete e.durationMs; delete e.keptMs;
-      this.base = baseBefore;
-      this.retry.push(() => this.finalize(runId, mode, outcome, totalMs, extra, d).then(() => undefined));
+      const e = this.log.runs[runId];
+      if (e) e.error = "journal-save-failed";
+      if (!this.retryJournal.has(runId)) {
+        this.retryJournal.add(runId);
+        this.retry.push(() => { this.retryJournal.delete(runId); return this.journalThenComplete(runId).then(() => undefined); });
+      }
       this.notice("HELLVAULT: не удалось сохранить запись забега для OBSIGAMA. Забег будет отправлен после следующего успешного сохранения.");
       return false;
     }
@@ -399,6 +427,8 @@ export class HellvaultObsigama {
     const e = this.log.runs[runId];
     const p = e?.payload;
     if (!e || e.state !== "pending" || !p) return false;
+    if (this.unjournaled.has(runId)) return false; // the journal holding this payload is not on disk yet
+    if (e.error === "journal-save-failed") delete e.error;
     const r = await this.client.endRun({ opId: p.opId, at: p.at, acct: p.acct, durationMs: p.durationMs, stats: p.stats, scores: p.scores });
     if (e.state !== "pending") return false; // completed meanwhile by a concurrent call
     if (r.saved) {
