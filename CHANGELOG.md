@@ -1,11 +1,53 @@
 # Changelog
 
+## Unreleased: Kill Log export dialog, run accounting checks (draft, Stage IV-A.6)
+
+- **Export dialog** (Kill Log → "Export…"): CSV or JSON; the whole history (default) or only the current search
+  results; folder: by default `<plugin folder>/exports` (inside `.obsidian`), or any folder inside the vault; the
+  choice is saved and can be reset to the default. The dialog shows the file path before writing.
+- Exports never overwrite: every export gets a time-stamped name, a second one in the same second gets " (2)". Before
+  this, a second export on the same day replaced the first one (reproduced).
+- CSV cells that start with `=`, `+`, `-`, `@`, tab or CR get a leading apostrophe so a spreadsheet does not run them as
+  formulas (before: a note named `=HYPERLINK(...)` was written as a live formula).
+- The success notice appears only after the file was written and read back, with the exact path, the count and the
+  buttons "Open folder" / "Copy path". Folders outside the vault, `..`, the plugin folder itself (saves, kill archive)
+  and the rest of the config folder are refused. Exports are local only; nothing is sent to OBSIGAMA.
+- Run accounting checked through the real game methods (arena death, story/linear respawn, wins, closing, "Start
+  over"); no defect found. Semantics: `docs/RUN_ACCOUNTING.md`.
+
 ## Unreleased: OBSIGAMA SDK 0.2.3 (draft)
 
 - Connecting HELLVAULT to an ObsiGama account no longer sends this device's totals to it. On a shared device account B
   got account A's kills, deaths, best arena wave and achievements after allowing the game (reproduced on Postgres v7).
 - "Import local progress into @user" is a separate, explicit button in the settings (ObsiGama asks to confirm).
 - Existing saves, achievements, history and queues are kept; nothing is assigned to an account by guessing.
+
+## Unreleased: complete kill history and finalization fixes (draft, Stage IV-A.5)
+
+- **Kill history without a limit.** Every kill (type, note, player, mode, run time, date) is kept in an archive in the plugin folder (`kills/`, monthly files of at most 5,000 entries, each with a `.bak` copy). The old in-save list (`killLog`, capped earlier) is moved there once on first start: copied, read back and verified before anything else; the save is not shortened.
+- **Kill log screen:** "Recent" (200 at a time, up to 1,000) and "All time" with search by note, date range, mode filter and pages of 100; grouped by day (local time; entries without a date last). Export to JSON or CSV (a note in the vault root). Clearing: everything or entries older than a date; only the kill log is cleared — achievements, statistics and OBSIGAMA data stay. Renaming a note updates its entries.
+- "Reset all progress" no longer clears the kill history (it has its own clear button); this is deliberate so a reset cannot silently drop the archive.
+- A damaged archive file whose both copies are unreadable is marked and never overwritten; other months keep working.
+- Performance (headless, in-memory disk): 100,000 kills — open 216 ms, search 17 ms, saving one new kill 9 ms; the screen renders at most 200 rows (recent) or 100 (one page).
+- **C1:** if the run journal cannot be written, the frozen result is kept and only the journal write is retried; the run is never recomputed and nothing is sent before the write succeeded.
+- **C2:** best values and one-time flags are reported per account: progress made under one account is no longer credited to the next account that plays on this device.
+
+## Unreleased: HELLVAULT run sessions (draft, on top of OBSIGAMA SDK 0.2.2)
+
+- A run now gets exactly one OBSIGAMA session when it really ends:
+  - **Victory**: story win (first time) or linear path win.
+  - **Defeat**: death on the endless arena.
+  - **Abandoned**: the saved unfinished run is discarded with "Start over".
+- The session duration is the run's active play time (no menus, pause, closed app) played under the account that finishes the run; it survives closing and reopening the game.
+- Leaving a run (menu, closing the tab, closing or crashing Obsidian) does not end it: the run stays saved and can be continued. Continuing a saved run does not create a new run or session. Its time reaches the profile in the session sent when the run ends or is discarded.
+- Every run gets a persistent **run id** when it starts. It is stored in the save, survives closing and continuing the game, and is never reused. Two different runs with identical time and kills are counted as two runs (the earlier value-based deduplication is removed). Saved runs from earlier versions get a run id on first start (additive save change; nothing is deleted).
+- OBSIGAMA keeps a journal of runs by run id in `obsigama-runs.json` (with a `.bak` copy) in the plugin folder. When a run ends, its complete result (run id, operation id `hv:<runId>:final`, outcome, duration, account or "unassigned", time, stat deltas, scores) is written to the journal first, then handed to the SDK as one operation, and the run is marked final only after the SDK confirmed it on disk.
+- **Crash recovery:** if Obsidian closes or a write fails in between, the journaled result is handed over again at the next start (or the next retry) with the same operation id and the same data. It is never recomputed from the current game state or the current account. The SDK adds it at most once and the server receives the same keys, so the run is counted exactly once. If the journal itself cannot be written, nothing is sent, the error is shown and kept, and the step is retried.
+- Runs marked "uncertain" by earlier test builds (no journaled result) are never sent automatically, because it cannot be known whether their session was already accepted; their time stays in the local journal.
+- **Accounts:** active time is counted separately for each account (and for "no account"). A session carries only the time played under the account that finishes the run. Time played under another account, or before the run was assigned, is never moved to another account; it is kept per account in a durable local record (`kept` in the journal, not removed when old run entries are pruned) for a future server-side time account. It is not shown as synced profile statistics. Results without an account still need "Add to @user" or the consent dialog.
+- Limitation: the current SDK and server session format has no outcome field, so the profile counts victory, defeat and abandoned sessions equally as runs. Telling them apart on the server needs a small protocol and schema extension (not done here; production stays unchanged).
+- Runs and play time lost earlier by SDK 0.1.x are not restored.
+- Limits: the server deduplicates keys in `ingest_log`. Schema v7 deletes none, but allows pruning after 30 days and a retention job is planned, so a result repeated after that retention (only possible after local data loss) could count twice. Losing both copies of the journal and of `obsigama-sync.json` loses unsent results.
 
 ## Unreleased: OBSIGAMA SDK 0.2.2 (draft)
 

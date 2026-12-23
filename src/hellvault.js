@@ -1324,12 +1324,58 @@ var WEAPONS = [
 // UI and narrative localization. IDs and save data remain language-independent.
 var GAME_LANGUAGE = "ru";
 var EN_RUNTIME = {
+  "Загрузка истории…": "Loading history…",
+  "Вся история хранится локально в этом хранилище и никуда не отправляется. Записей: {0}. Нажмите на название заметки, чтобы открыть её.": "The whole history is stored locally in this vault and is never sent anywhere. Entries: {0}. Click a note name to open it.",
+  "Журнал не удалось сохранить: {0}. Новые записи сохранятся при следующей попытке.": "The kill log could not be saved: {0}. New entries are saved on the next attempt.",
+  "Последние 1000": "Last 1,000",
+  "Вся история": "All-time history",
+  "Экспорт JSON": "Export JSON",
+  "Экспорт CSV": "Export CSV",
+  "Очистить…": "Clear…",
+  "Показать ещё ({0})": "Show more ({0})",
+  "Враг или заметка": "Enemy or note",
+  "С даты": "From date",
+  "По дату": "To date",
+  "Все режимы": "All modes",
+  "История": "Story",
+  "Линейный путь": "Linear path",
+  "Найти": "Search",
+  "Найдено: {0} · страница {1} из {2}": "Found: {0} · page {1} of {2}",
+  "← Новее": "← Newer",
+  "Старее →": "Older →",
+  "Неизвестная дата": "Unknown date",
+  "забег {0}": "run {0}",
+  "Удаляются только записи журнала убийств. Не затрагиваются: общее число убийств, достижения, сохранения, рекорды арены, статистика OBSIGAMA, история завершённых забегов и очередь синхронизации.": "Only kill log entries are deleted. Not affected: total kills, achievements, saves, arena records, OBSIGAMA statistics, the history of finished runs and the sync queue.",
+  "Всё до выбранной даты": "Everything before the chosen date",
+  "Будут удалены все {0} записей журнала, включая записи без даты. Это нельзя отменить; при необходимости сначала сделайте экспорт.": "All {0} kill log entries will be deleted, including entries without a date. This cannot be undone; export first if needed.",
+  "Будут удалены {0} записей до {1}. Записи без даты останутся. Это нельзя отменить.": "{0} entries before {1} will be deleted. Entries without a date stay. This cannot be undone.",
+  "Удалить {0} записей": "Delete {0} entries",
+  "Удалено записей журнала: {0}": "Kill log entries deleted: {0}",
+  "Журнал сохранён в «{0}» ({1} записей)": "Kill log saved to “{0}” ({1} entries)",
+  "Экспорт…": "Export…",
+  "Открыть папку": "Open folder",
+  "Копировать путь": "Copy path",
+  "Эту папку плагина нельзя выбрать: в ней сохранения и архив журнала.": "This plugin folder cannot be used: it holds the saves and the kill archive.",
+  "Папку настроек Obsidian выбрать нельзя (кроме папки экспорта по умолчанию).": "The Obsidian config folder cannot be used (except the default export folder).",
+  "Нужна папка внутри хранилища: внешние и абсолютные пути не поддерживаются.": "Choose a folder inside the vault: external and absolute paths are not supported.",
+  "Путь не может содержать «..».": "The path cannot contain “..”.",
+  "Недопустимое имя папки.": "Invalid folder name.",
+  "Экспорт журнала убийств": "Export kill log",
+  "Формат": "Format",
+  "Что экспортировать": "What to export",
+  "Вся история ({0})": "Whole history ({0})",
+  "Только найденное ({0})": "Only the search results ({0})",
+  "Папка": "Folder",
+  "Папка внутри хранилища. Пусто — папка exports плагина.": "A folder inside the vault. Empty: the plugin's exports folder.",
+  "По умолчанию": "Default",
+  "Файл: {0}/{1}.{2} (существующие файлы не перезаписываются)": "File: {0}/{1}.{2} (existing files are never overwritten)",
+  "Экспортировать": "Export",
+  "Не удалось сохранить: {0}": "Could not save: {0}",
   "Игрок": "Player",
   "убил": "killed",
   "Убийства": "Kills",
   "ЖУРНАЛ УБИЙСТВ": "KILL LOG",
   "Здесь появятся побеждённые враги и ссылки на их заметки.": "Defeated enemies and links to their notes will appear here.",
-  "Последние 1000 убийств хранятся локально. Нажмите на название заметки, чтобы открыть её.": "The last 1,000 kills are stored locally. Click a note name to open it.",
   "Заметка не найдена": "Note not found",
   "число": "number",
   "Громкость эффектов": "Effects volume",
@@ -1804,6 +1850,9 @@ var Game = class {
     this.applySettings(this.data.settings);
     if (this.data.run) this.loadRun(this.data.run);
     else this.newRun();
+    // OBSIGAMA: a view opened at startup only shows the main menu; nothing is played or resumed yet.
+    this.noteRunView(this.data.run ? (this.data.run.mode || this.mode) : this.mode, this.data.run, true);
+    if (this.data.run && !this.data.run.runId) this.data.run.runId = this.run.runId;
     this.bindInput();
     this.resize();
     if (typeof ResizeObserver !== "undefined") {
@@ -1911,13 +1960,24 @@ var Game = class {
     this.data.lastMode = mode;
     this.world = generateModeWorld(mode);
     const saved = fresh ? null : this.data.runs[mode];
+    // OBSIGAMA: starting a mode over discards its saved unfinished run (an "abandoned" run).
+    if (fresh && this.data.runs[mode]) this.noteRunDiscarded(mode, this.data.runs[mode]);
     this.loadRun(saved || this.freshRun());
     this.data.run = this.snapshot();
     this.data.runs[mode] = this.data.run;
+    this.noteRunView(mode, saved, false);
     this.state = "menu";
     this.persist();
     if (this.run.awaitingUpgrade) this.openMenu("upgrade");
     else this.resume();
+  }
+  noteRunDiscarded(mode, saved) {
+    try { this.opts.onRunDiscarded?.(mode, saved); }
+    catch (e) { console.warn("[HELLVAULT] OBSIGAMA discarded run", e); }
+  }
+  noteRunView(mode, saved, startup) {
+    try { this.opts.onRunView?.(mode, saved, startup, this.run?.runId); }
+    catch (e) { console.warn("[HELLVAULT] OBSIGAMA run view", e); }
   }
   // Поле кратчайших путей позволяет врагам обходить стены, а не упираться в них.
   navigation() {
@@ -2078,7 +2138,7 @@ var Game = class {
     this.data.records.sort((a, b) => b.wave - a.wave || b.kills - a.kills || b.time - a.time);
     this.data.records = this.data.records.slice(0, 10);
     try {
-      this.opts.onRunEnd?.("arena", { kills: r.kills, time: r.time, completedWave: r.completedWave });
+      this.opts.onRunEnd?.("arena", { kills: r.kills, time: r.time, completedWave: r.completedWave, runId: r.runId });
     } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     this.data.runs.arena = null;
     this.data.run = null;
@@ -2090,7 +2150,7 @@ var Game = class {
     this.run.bossDead = true;
     this.data.progress.stats.linear_wins = (this.data.progress.stats.linear_wins || 0) + 1;
     try {
-      this.opts.onRunEnd?.("linear", { kills: this.run.kills, time: this.run.time });
+      this.opts.onRunEnd?.("linear", { kills: this.run.kills, time: this.run.time, runId: this.run.runId });
     } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     this.sfx.play("win");
     this.persist();
@@ -2149,6 +2209,8 @@ var Game = class {
   freshRun() {
     const s = this.world.start;
     return {
+      // Stable identity of this run for OBSIGAMA: created once per new run, kept in the save, never reused.
+      runId: newRunId(),
       x: s.x,
       y: s.y,
       a: s.a,
@@ -2688,9 +2750,11 @@ var Game = class {
       time: Math.max(0, Math.floor(this.run.time || 0)),
       at: Date.now()
     };
-    const log = this.data.progress.killLog || (this.data.progress.killLog = []);
-    log.push(entry);
-    if (log.length > 1000) log.splice(0, log.length - 1000);
+    // Stage IV-A.5B: the full history lives in the kill archive (plugin folder, batched writes); without one (tests,
+    // embedding) the entry goes to data.progress.killLog. Nothing is deleted by count any more.
+    const stored = this.opts.onKill ? this.opts.onKill(entry) : null;
+    if (!stored) (this.data.progress.killLog || (this.data.progress.killLog = [])).push(entry);
+    else if (this.killCache) this.killCache.push(stored);
     if (this.killFeed) {
       const item = el("div", "vs-kill-feed-item", void 0, this.killFeed);
       el("span", "vs-kill-feed-player", player, item);
@@ -2926,7 +2990,7 @@ var Game = class {
     this.checkAch();
     if (first) {
       try {
-        this.opts.onRunEnd?.("story", { kills: this.run.kills, time: this.run.time });
+        this.opts.onRunEnd?.("story", { kills: this.run.kills, time: this.run.time, runId: this.run.runId });
       } catch (e) { console.warn("[HELLVAULT] OBSIGAMA run callback", e); }
     }
     this.persist();
@@ -3809,28 +3873,138 @@ var Game = class {
       for (const value of [i + 1, r.wave, r.kills, fmtTime(r.time), { easy: tr("Лёгкая"), normal: tr("Средняя"), hard: tr("Хард") }[r.difficulty] || r.difficulty, new Date(r.date).toLocaleDateString(gameLocale())]) el("td", void 0, String(value), tr);
     });
   }
+  killSource() {
+    try { return this.opts.killArchive?.() || null; } catch { return null; }
+  }
+  /** Every kill (oldest first) from the one data source: the archive, or the save's own list without an archive. */
+  killList() {
+    const arc = this.killSource();
+    if (!arc) return (this.data.progress.killLog || []).map((e, i) => ({ ...HV_KILLS.clean(e), id: "m" + i })).filter((e) => e.type);
+    if (this.killCache) return this.killCache;
+    if (!this.killLoading) {
+      this.killLoading = true;
+      if (!this.killUnsub) this.killUnsub = arc.onChange(() => { this.killCache = null; });
+      arc.all().then((list) => {
+        this.killCache = list;
+        this.killLoading = false;
+        if (this.state !== "playing" && this.tab === "kills") this.buildMenu();
+      }, (e) => { this.killLoading = false; console.warn("[HELLVAULT] Kill log load", e); });
+    }
+    return null;
+  }
   menuKills(body) {
     el("h2", "vs-win-title", tr("ЖУРНАЛ УБИЙСТВ"), body);
-    const log = this.data.progress.killLog || [];
-    if (!log.length) {
+    const v = this.killView || (this.killView = { tab: "recent", text: "", from: "", to: "", mode: "", page: 0, shown: 200, confirm: null });
+    const list = this.killList();
+    if (!list) { el("p", "vs-intro", tr("Загрузка истории…"), body); return; }
+    const arc = this.killSource();
+    if (!list.length && !v.confirm) {
       el("p", "vs-intro", tr("Здесь появятся побеждённые враги и ссылки на их заметки."), body);
       return;
     }
-    el("p", "vs-intro", tr("Последние 1000 убийств хранятся локально. Нажмите на название заметки, чтобы открыть её."), body);
+    el("p", "vs-intro", tr`Вся история хранится локально в этом хранилище и никуда не отправляется. Записей: ${list.length.toLocaleString(gameLocale())}. Нажмите на название заметки, чтобы открыть её.`, body);
+    if (arc?.lastError) el("p", "vs-tip", tr`Журнал не удалось сохранить: ${arc.lastError}. Новые записи сохранятся при следующей попытке.`, body);
+    const tabs = el("div", "vs-row vs-kill-tabs", void 0, body);
+    this.btn(tabs, tr("Последние 1000"), () => { v.tab = "recent"; v.confirm = null; this.buildMenu(); }, v.tab === "recent" ? "vs-primary" : "");
+    this.btn(tabs, tr("Вся история"), () => { v.tab = "all"; v.confirm = null; this.buildMenu(); }, v.tab === "all" ? "vs-primary" : "");
+    this.btn(tabs, tr("Экспорт…"), () => this.exportKills());
+    this.btn(tabs, tr("Очистить…"), () => { v.confirm = { kind: "menu", before: "" }; this.buildMenu(); });
+    if (v.confirm) return this.killClearPanel(body, list, v);
+    const enemy = (t) => EDEF[t]?.name || t;
+    if (v.tab === "recent") {
+      const recent = list.slice(-1000).reverse();
+      this.killRows(body, recent.slice(0, v.shown), arc);
+      if (recent.length > v.shown) this.btn(body, tr`Показать ещё (${Math.min(200, recent.length - v.shown)})`, () => { v.shown += 200; this.buildMenu(); });
+      return;
+    }
+    // all-time history: search, filters, pages of 100 rows
+    const form = el("div", "vs-kill-filters", void 0, body);
+    const text = el("input", "vs-input", void 0, form); text.type = "search"; text.placeholder = tr("Враг или заметка"); text.value = v.text;
+    const from = el("input", "vs-input", void 0, form); from.type = "date"; from.value = v.from; from.title = tr("С даты");
+    const to = el("input", "vs-input", void 0, form); to.type = "date"; to.value = v.to; to.title = tr("По дату");
+    const mode = el("select", "vs-input", void 0, form);
+    for (const [val, label] of [["", tr("Все режимы")], ["story", tr("История")], ["linear", tr("Линейный путь")], ["arena", tr("Арена")]]) { const o = el("option", void 0, label, mode); o.value = val; if (v.mode === val) o.selected = true; }
+    const apply = () => { Object.assign(v, { text: text.value, from: from.value, to: to.value, mode: mode.value, page: 0 }); this.buildMenu(); };
+    text.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") apply(); };
+    for (const x of [from, to, mode]) x.onchange = apply;
+    this.btn(form, tr("Найти"), apply, "vs-primary");
+    const res = HV_KILLS.query(list, { text: v.text, from: v.from, to: v.to, mode: v.mode, page: v.page, size: 100 }, enemy);
+    if (v.page >= res.pages) v.page = res.pages - 1;
+    el("p", "vs-muted", tr`Найдено: ${res.total.toLocaleString(gameLocale())} · страница ${v.page + 1} из ${res.pages}`, body);
+    this.killRows(body, res.items, arc);
+    const nav = el("div", "vs-row", void 0, body);
+    if (v.page > 0) this.btn(nav, tr("← Новее"), () => { v.page--; this.buildMenu(); });
+    if (v.page < res.pages - 1) this.btn(nav, tr("Старее →"), () => { v.page++; this.buildMenu(); });
+  }
+  /** Rows grouped by local calendar day (newest first); entries without a reliable time under "Unknown date". */
+  killRows(body, items, arc) {
     const list = el("div", "vs-kill-log", void 0, body);
-    for (const entry of [...log].reverse()) {
-      const row = el("div", "vs-kill-row", void 0, list);
-      el("span", "vs-kill-time", fmtTime(entry.time || 0), row);
-      el("span", "vs-kill-player", entry.player || tr("Игрок"), row);
-      el("span", "vs-kill-type", EDEF[entry.type]?.name || entry.type, row);
-      if (entry.noteName) {
-        if (entry.notePath && this.opts.onOpenNote) {
-          const link = el("button", "vs-link vs-kill-note", entry.noteName, row);
-          link.title = entry.notePath;
-          link.onclick = () => { void Promise.resolve(this.opts.onOpenNote(entry.notePath)).catch((e) => console.warn("[HELLVAULT] Open note", e)); };
-        } else el("span", "vs-kill-note", entry.noteName, row);
+    const modes = { story: tr("История"), linear: tr("Линейный путь"), arena: tr("Арена") };
+    for (const g of HV_KILLS.groupByDay(items)) {
+      const head = g.day ? new Date(+g.day.slice(0, 4), +g.day.slice(5, 7) - 1, +g.day.slice(8, 10)).toLocaleDateString(gameLocale(), { weekday: "short", day: "numeric", month: "long", year: "numeric" }) : tr("Неизвестная дата");
+      el("div", "vs-kill-day", `${head} · ${g.items.length}`, list);
+      for (const entry of g.items) {
+        const row = el("div", "vs-kill-row", void 0, list);
+        if (entry.at != null) el("span", "vs-kill-clock", new Date(entry.at).toLocaleTimeString(gameLocale(), { hour: "2-digit", minute: "2-digit", second: "2-digit" }), row);
+        el("span", "vs-kill-time", tr`забег ${fmtTime(entry.time || 0)}`, row);
+        el("span", "vs-kill-player", entry.player || tr("Игрок"), row);
+        el("span", "vs-kill-type", EDEF[entry.type]?.name || entry.type, row);
+        const note = arc ? arc.resolve(entry) : { path: entry.notePath, name: entry.noteName };
+        if (note.name) {
+          if (note.path && this.opts.onOpenNote) {
+            const link = el("button", "vs-link vs-kill-note", note.name, row);
+            link.title = note.path;
+            link.onclick = () => { void Promise.resolve(this.opts.onOpenNote(note.path)).catch((e) => console.warn("[HELLVAULT] Open note", e)); };
+          } else el("span", "vs-kill-note", note.name, row);
+        }
+        if (entry.mode && modes[entry.mode]) el("span", "vs-kill-mode", modes[entry.mode], row);
       }
     }
+  }
+  killClearPanel(body, list, v) {
+    const box = el("div", "vs-kill-clear", void 0, body);
+    el("p", "vs-intro", tr("Удаляются только записи журнала убийств. Не затрагиваются: общее число убийств, достижения, сохранения, рекорды арены, статистика OBSIGAMA, история завершённых забегов и очередь синхронизации."), box);
+    if (v.confirm.kind === "menu") {
+      const row = el("div", "vs-row", void 0, box);
+      this.btn(row, tr("Вся история"), () => { v.confirm = { kind: "all", n: list.length }; this.buildMenu(); });
+      const date = el("input", "vs-input", void 0, row); date.type = "date"; date.value = v.confirm.before || "";
+      date.onkeydown = (e) => e.stopPropagation();
+      this.btn(row, tr("Всё до выбранной даты"), () => {
+        if (!date.value) return;
+        const before = new Date(+date.value.slice(0, 4), +date.value.slice(5, 7) - 1, +date.value.slice(8, 10)).getTime(); // local midnight
+        v.confirm = { kind: "before", day: date.value, before, n: list.filter((e) => e.at != null && e.at < before).length };
+        this.buildMenu();
+      });
+      this.btn(row, tr("Отмена"), () => { v.confirm = null; this.buildMenu(); });
+      return;
+    }
+    el("p", "vs-tip", v.confirm.kind === "all" ? tr`Будут удалены все ${v.confirm.n} записей журнала, включая записи без даты. Это нельзя отменить; при необходимости сначала сделайте экспорт.` : tr`Будут удалены ${v.confirm.n} записей до ${v.confirm.day}. Записи без даты останутся. Это нельзя отменить.`, box);
+    const row = el("div", "vs-row", void 0, box);
+    this.btn(row, tr`Удалить ${v.confirm.n} записей`, () => {
+      const c = v.confirm;
+      v.confirm = null;
+      Promise.resolve(this.opts.onClearKills?.(c.kind === "all" ? {} : { before: c.before })).then(() => {
+        this.killCache = null;
+        if (!this.killSource()) {
+          const keep = (this.data.progress.killLog || []).filter((e) => c.kind !== "all" && e.at != null && e.at >= c.before);
+          this.data.progress.killLog = keep;
+          try { this.opts.onSave?.(this.data); } catch {}
+        }
+        this.buildMenu();
+      }, (e) => { console.warn("[HELLVAULT] Kill log clear", e); this.buildMenu(); });
+    }, "vs-danger");
+    this.btn(row, tr("Отмена"), () => { v.confirm = null; this.buildMenu(); });
+  }
+  /** Opens the export dialog with the whole history and, if a search or filter is set, the filtered entries. */
+  exportKills() {
+    const list = this.killList() || [];
+    const arc = this.killSource();
+    const resolve = (e) => { const n = arc ? arc.resolve(e) : { path: e.notePath, name: e.noteName }; return { ...e, noteName: n.name, notePath: n.path }; };
+    const v = this.killView || {};
+    const filtering = v.tab === "all" && !!(v.text || v.from || v.to || v.mode);
+    const enemy = (t) => EDEF[t]?.name || t;
+    const filtered = filtering ? HV_KILLS.query(list, { text: v.text, from: v.from, to: v.to, mode: v.mode, page: 0, size: Math.max(1, list.length) }, enemy).items.map(resolve) : null;
+    void Promise.resolve(this.opts.onExportKills?.({ all: list.map(resolve), filtered })).catch((e) => console.warn("[HELLVAULT] Kill log export", e));
   }
   menuGameOver(body) {
     el("h2", "vs-win-title", tr("ЗАБЕГ ЗАВЕРШЁН"), body);
@@ -4087,7 +4261,9 @@ var DEFAULT_SETTINGS = {
   useNoteNames: true,
   includedFolders: [],
   excludedFolders: [],
-  showFps: false
+  showFps: false,
+  // Kill log export folder (vault-relative); "" = `<plugin folder>/exports`
+  exportFolder: ""
 };
 function defaultData() {
   return {
@@ -4098,6 +4274,23 @@ function defaultData() {
     lastMode: "story",
     run: null
   };
+}
+// Run ids for OBSIGAMA: random, never derived from time, kills or other run values.
+function newRunId() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  } catch (e) { /* fall through */ }
+  return "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
+}
+// Additive save migration: saved runs from earlier versions get a run id; nothing else changes, nothing is removed.
+function ensureRunIds(d) {
+  let changed = false;
+  for (const mode of ["story", "linear", "arena"]) {
+    const r = d.runs[mode];
+    if (r && typeof r === "object" && typeof r.runId !== "string") { r.runId = newRunId(); changed = true; }
+  }
+  if (d.run && typeof d.run === "object" && typeof d.run.runId !== "string") { d.run.runId = newRunId(); changed = true; }
+  return changed;
 }
 function mergeData(raw) {
   const d = defaultData();
@@ -4115,8 +4308,9 @@ function mergeData(raw) {
     d.progress.achievements = { ...r.progress.achievements || {} };
     d.progress.stats = { ...r.progress.stats || {} };
     d.progress.lore = Array.isArray(r.progress.lore) ? [...r.progress.lore] : [];
-    d.progress.killLog = Array.isArray(r.progress.killLog) ? r.progress.killLog.filter((entry) => entry && typeof entry.type === "string").slice(-1000) : [];
+    d.progress.killLog = Array.isArray(r.progress.killLog) ? r.progress.killLog.filter((entry) => entry && typeof entry.type === "string") : [];
   }
+  if (typeof d.settings.exportFolder !== "string") d.settings.exportFolder = "";
   d.settings.includedFolders = normalizeExcludedFolders(d.settings.includedFolders);
   d.settings.excludedFolders = normalizeExcludedFolders(d.settings.excludedFolders);
   if (r.runs && typeof r.runs === "object") {
@@ -4127,6 +4321,72 @@ function mergeData(raw) {
   d.lastMode = ["story", "linear", "arena"].includes(r.lastMode) ? r.lastMode : "story";
   d.run = d.runs[d.lastMode] || null;
   return d;
+}
+
+function exportFolderError(code) {
+  if (code === "plugin") return tr("Эту папку плагина нельзя выбрать: в ней сохранения и архив журнала.");
+  if (code === "config") return tr("Папку настроек Obsidian выбрать нельзя (кроме папки экспорта по умолчанию).");
+  if (code === "absolute") return tr("Нужна папка внутри хранилища: внешние и абсолютные пути не поддерживаются.");
+  if (code === "traversal") return tr("Путь не может содержать «..».");
+  return tr("Недопустимое имя папки.");
+}
+/** Kill log export dialog: format, scope, folder (saved, with reset), path preview; writes only on "Export". */
+// created on first use: tests load the bundle with an obsidian stub that has no Modal
+let KillExportModalClass = null;
+function killExportModal() {
+  return KillExportModalClass || (KillExportModalClass = class extends import_obsidian.Modal {
+  constructor(app, plugin, sets) {
+    super(app);
+    this.plugin = plugin;
+    this.sets = sets || { all: [], filtered: null };
+    this.format = "csv";
+    this.scope = "all";
+    this.folder = plugin.data.settings.exportFolder || "";
+    this.busy = false;
+  }
+  onOpen() { this.draw(); }
+  rows() { return this.scope === "filtered" && this.sets.filtered ? this.sets.filtered : this.sets.all; }
+  draw() {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.setTitle?.(tr("Экспорт журнала убийств"));
+    new import_obsidian.Setting(contentEl).setName(tr("Формат")).addDropdown((d) => d.addOption("csv", "CSV").addOption("json", "JSON").setValue(this.format).onChange((v) => { this.format = v; this.draw(); }));
+    new import_obsidian.Setting(contentEl).setName(tr("Что экспортировать")).addDropdown((d) => {
+      d.addOption("all", tr`Вся история (${this.sets.all.length})`);
+      if (this.sets.filtered) d.addOption("filtered", tr`Только найденное (${this.sets.filtered.length})`);
+      d.setValue(this.scope).onChange((v) => { this.scope = v; this.draw(); });
+    });
+    const chk = HV_KILLS.exportFolder(this.folder, { configDir: this.app.vault.configDir, pluginDir: this.plugin.pluginDir() });
+    new import_obsidian.Setting(contentEl).setName(tr("Папка"))
+      .setDesc(tr("Папка внутри хранилища. Пусто — папка exports плагина."))
+      .addText((t) => { t.setPlaceholder(`${this.plugin.pluginDir()}/exports`).setValue(this.folder); t.inputEl.onchange = () => { this.folder = t.getValue(); this.draw(); }; })
+      .addButton((b) => b.setButtonText(tr("По умолчанию")).onClick(() => { this.folder = ""; this.draw(); }));
+    const ext = this.format === "csv" ? "csv" : "json";
+    const prev = contentEl.createEl("p", { cls: chk.ok ? "vs-muted" : "mod-warning" });
+    prev.textContent = chk.ok ? tr`Файл: ${chk.path}/${HV_KILLS.exportBaseName()}.${ext} (существующие файлы не перезаписываются)` : exportFolderError(chk.error);
+    this.errEl = contentEl.createEl("p", { cls: "mod-warning" });
+    new import_obsidian.Setting(contentEl)
+      .addButton((b) => b.setButtonText(tr("Отмена")).onClick(() => this.close()))
+      .addButton((b) => {
+        b.setButtonText(tr("Экспортировать")).setCta().setDisabled(!chk.ok || this.busy).onClick(() => { void this.run(b); });
+      });
+  }
+  async run(b) {
+    if (this.busy) return;
+    this.busy = true; b.setDisabled(true); this.errEl.textContent = "";
+    try {
+      const res = await this.plugin.writeKillExport(this.format, this.rows(), this.folder);
+      this.plugin.data.settings.exportFolder = HV_KILLS.exportFolder(this.folder, { configDir: this.app.vault.configDir, pluginDir: this.plugin.pluginDir() }).isDefault ? "" : res.folder;
+      await this.plugin.saveData(this.plugin.data);
+      this.close();
+      this.plugin.showExportDone(res);
+    } catch (e) {
+      this.busy = false; b.setDisabled(false);
+      this.errEl.textContent = tr`Не удалось сохранить: ${e && e.message || e}`;
+    }
+  }
+  onClose() { this.contentEl.empty(); }
+});
 }
 
 // src/main.ts
@@ -4163,7 +4423,13 @@ var ShardsView = class extends import_obsidian.ItemView {
       onActiveTime: (seconds) => this.plugin.obsigama?.recordActiveTime(seconds),
       onRunPause: () => this.plugin.obsigama?.flushActiveTime(),
       onRunEnd: (kind, run) => this.plugin.obsigama?.endRun(this.plugin.data, kind, run),
-      onExportLore: () => this.plugin.exportLore()
+      onRunDiscarded: (mode, saved) => this.plugin.obsigama?.discardRun(this.plugin.data, mode, saved),
+      onRunView: (mode, saved, startup, runId) => this.plugin.obsigama?.viewRun(mode, saved, startup, runId),
+      onExportLore: () => this.plugin.exportLore(),
+      onKill: (entry) => this.plugin.kills?.add(entry) || null,
+      killArchive: () => this.plugin.kills,
+      onClearKills: (o) => this.plugin.clearKills(o),
+      onExportKills: (sets) => this.plugin.exportKills(sets)
     });
   }
   applySettings(s) {
@@ -4174,6 +4440,7 @@ var ShardsView = class extends import_obsidian.ItemView {
     this.game = null;
     try { this.plugin.obsigama?.flushPartial(this.plugin.data); }
     catch (e) { console.warn("[HELLVAULT] OBSIGAMA partial progress", e); }
+    await this.plugin.kills?.flush();
     await this.plugin.flushSave();
   }
 };
@@ -4188,6 +4455,10 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
   }
   async onload() {
     this.data = mergeData(await this.loadData());
+    if (ensureRunIds(this.data)) this.requestSave();
+    // Kill history archive (Stage IV-A.5B): the old list in data.json is copied once (verified) and kept as it was.
+    this.kills = await new HV_KILLS.KillArchive(this.app.vault.adapter, this.pluginDir()).open();
+    this.kills.migrateLegacy(this.data.progress.killLog).catch((e) => console.warn("[HELLVAULT] Kill log migration", e));
     for (const event of ["create", "delete"]) {
       this.registerEvent(this.app.vault.on(event, () => this.invalidateNoteIndex()));
     }
@@ -4202,6 +4473,7 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
         }
       }
       if (changed) this.requestSave();
+      void this.kills?.rename(oldPath, file.path, typeof file.basename === "string" ? file.basename : null);
       this.invalidateNoteIndex();
     }));
     setGameLanguage(this.data.settings.language);
@@ -4222,6 +4494,7 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
     catch (e) { console.warn("[HELLVAULT] OBSIGAMA partial progress", e); }
     this.obsigama?.client.destroy();
     this.obsigama = null;
+    await this.kills?.flush();
     await this.flushSave();
   }
   invalidateNoteIndex(refreshGame = true) {
@@ -4255,6 +4528,48 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
       if (status?.signedIn && typeof status.username === "string" && status.username.trim()) return "@" + status.username.trim().replace(/^@+/, "");
     } catch {}
     return tr("Игрок");
+  }
+  /** Kill log: delete entries (all, or before a local day). Saves, totals, achievements, records and OBSIGAMA data stay. */
+  async clearKills(o = {}) {
+    const n = await this.kills.clear(o);
+    const before = o.before;
+    const old = this.data.progress.killLog || [];
+    const keep = before == null ? [] : old.filter((e) => Number.isFinite(e.at) && e.at >= before || !Number.isFinite(e.at));
+    if (keep.length !== old.length) { this.data.progress.killLog = keep; await this.saveData(this.data); }
+    new import_obsidian.Notice(tr`Удалено записей журнала: ${n}`);
+    return n;
+  }
+  /** Plugin folder (vault-relative), where the saves and the kill archive live. */
+  pluginDir() {
+    return this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+  }
+  /** Kill log export: opens the dialog (sets = { all, filtered }). */
+  exportKills(sets) {
+    new (killExportModal())(this.app, this, sets).open();
+  }
+  /**
+   * Writes one export file; never overwrites and never reports success before the file was read back.
+   * Local only: nothing is sent to OBSIGAMA or anywhere else.
+   */
+  async writeKillExport(format, rows, folderInput) {
+    const chk = HV_KILLS.exportFolder(folderInput, { configDir: this.app.vault.configDir, pluginDir: this.pluginDir() });
+    if (!chk.ok) throw new Error(exportFolderError(chk.error));
+    const text = HV_KILLS.exportText(format === "csv" ? "csv" : "json", rows, (t) => EDEF[t]?.name || t);
+    const path = await HV_KILLS.writeExport(this.app.vault.adapter, chk.path, HV_KILLS.exportBaseName(), format === "csv" ? "csv" : "json", text);
+    return { path, count: rows.length, folder: chk.path };
+  }
+  showExportDone(res) {
+    const frag = document.createDocumentFragment();
+    const p = document.createElement("div");
+    p.textContent = tr`Журнал сохранён в «${res.path}» (${res.count} записей)`;
+    frag.appendChild(p);
+    const row = document.createElement("div");
+    const button = (label, fn) => { const b = document.createElement("button"); b.textContent = label; b.onclick = (e) => { e.stopPropagation(); fn(); }; row.appendChild(b); };
+    const full = this.app.vault.adapter.getFullPath?.(res.path) || res.path;
+    if (typeof this.app.showInFolder === "function") button(tr("Открыть папку"), () => { try { this.app.showInFolder(res.path); } catch (e) { console.warn(e); } });
+    if (navigator?.clipboard?.writeText) button(tr("Копировать путь"), () => { void navigator.clipboard.writeText(full); });
+    frag.appendChild(row);
+    new import_obsidian.Notice(frag, 12000);
   }
   async openNote(path) {
     const file = this.app.vault.getAbstractFileByPath(path);
@@ -4450,7 +4765,7 @@ var ShardsSettingTab = class extends import_obsidian.PluginSettingTab {
       this.plugin.app.workspace.detachLeavesOfType(VIEW_TYPE_SHARDS);
       const keep = this.plugin.data.settings;
       this.plugin.data = mergeData({ settings: keep });
-      try { this.plugin.obsigama?.rebase(this.plugin.data); }
+      try { this.plugin.obsigama?.resetRuns(); this.plugin.obsigama?.rebase(this.plugin.data); }
       catch (e) { console.warn("[HELLVAULT] OBSIGAMA reset", e); }
       await this.plugin.flushSave();
       new import_obsidian.Notice(tr("Прогресс HELLVAULT сброшен"));
