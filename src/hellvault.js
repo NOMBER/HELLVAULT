@@ -1352,6 +1352,25 @@ var EN_RUNTIME = {
   "Удалить {0} записей": "Delete {0} entries",
   "Удалено записей журнала: {0}": "Kill log entries deleted: {0}",
   "Журнал сохранён в «{0}» ({1} записей)": "Kill log saved to “{0}” ({1} entries)",
+  "Экспорт…": "Export…",
+  "Открыть папку": "Open folder",
+  "Копировать путь": "Copy path",
+  "Эту папку плагина нельзя выбрать: в ней сохранения и архив журнала.": "This plugin folder cannot be used: it holds the saves and the kill archive.",
+  "Папку настроек Obsidian выбрать нельзя (кроме папки экспорта по умолчанию).": "The Obsidian config folder cannot be used (except the default export folder).",
+  "Нужна папка внутри хранилища: внешние и абсолютные пути не поддерживаются.": "Choose a folder inside the vault: external and absolute paths are not supported.",
+  "Путь не может содержать «..».": "The path cannot contain “..”.",
+  "Недопустимое имя папки.": "Invalid folder name.",
+  "Экспорт журнала убийств": "Export kill log",
+  "Формат": "Format",
+  "Что экспортировать": "What to export",
+  "Вся история ({0})": "Whole history ({0})",
+  "Только найденное ({0})": "Only the search results ({0})",
+  "Папка": "Folder",
+  "Папка внутри хранилища. Пусто — папка exports плагина.": "A folder inside the vault. Empty: the plugin's exports folder.",
+  "По умолчанию": "Default",
+  "Файл: {0}/{1}.{2} (существующие файлы не перезаписываются)": "File: {0}/{1}.{2} (existing files are never overwritten)",
+  "Экспортировать": "Export",
+  "Не удалось сохранить: {0}": "Could not save: {0}",
   "Игрок": "Player",
   "убил": "killed",
   "Убийства": "Kills",
@@ -3888,8 +3907,7 @@ var Game = class {
     const tabs = el("div", "vs-row vs-kill-tabs", void 0, body);
     this.btn(tabs, tr("Последние 1000"), () => { v.tab = "recent"; v.confirm = null; this.buildMenu(); }, v.tab === "recent" ? "vs-primary" : "");
     this.btn(tabs, tr("Вся история"), () => { v.tab = "all"; v.confirm = null; this.buildMenu(); }, v.tab === "all" ? "vs-primary" : "");
-    this.btn(tabs, tr("Экспорт JSON"), () => this.exportKills("json"));
-    this.btn(tabs, tr("Экспорт CSV"), () => this.exportKills("csv"));
+    this.btn(tabs, tr("Экспорт…"), () => this.exportKills());
     this.btn(tabs, tr("Очистить…"), () => { v.confirm = { kind: "menu", before: "" }; this.buildMenu(); });
     if (v.confirm) return this.killClearPanel(body, list, v);
     const enemy = (t) => EDEF[t]?.name || t;
@@ -3977,11 +3995,16 @@ var Game = class {
     }, "vs-danger");
     this.btn(row, tr("Отмена"), () => { v.confirm = null; this.buildMenu(); });
   }
-  exportKills(format) {
+  /** Opens the export dialog with the whole history and, if a search or filter is set, the filtered entries. */
+  exportKills() {
     const list = this.killList() || [];
     const arc = this.killSource();
-    const rows = list.map((e) => { const n = arc ? arc.resolve(e) : { path: e.notePath, name: e.noteName }; return { ...e, noteName: n.name, notePath: n.path }; });
-    void Promise.resolve(this.opts.onExportKills?.(format, rows)).catch((e) => console.warn("[HELLVAULT] Kill log export", e));
+    const resolve = (e) => { const n = arc ? arc.resolve(e) : { path: e.notePath, name: e.noteName }; return { ...e, noteName: n.name, notePath: n.path }; };
+    const v = this.killView || {};
+    const filtering = v.tab === "all" && !!(v.text || v.from || v.to || v.mode);
+    const enemy = (t) => EDEF[t]?.name || t;
+    const filtered = filtering ? HV_KILLS.query(list, { text: v.text, from: v.from, to: v.to, mode: v.mode, page: 0, size: Math.max(1, list.length) }, enemy).items.map(resolve) : null;
+    void Promise.resolve(this.opts.onExportKills?.({ all: list.map(resolve), filtered })).catch((e) => console.warn("[HELLVAULT] Kill log export", e));
   }
   menuGameOver(body) {
     el("h2", "vs-win-title", tr("ЗАБЕГ ЗАВЕРШЁН"), body);
@@ -4238,7 +4261,9 @@ var DEFAULT_SETTINGS = {
   useNoteNames: true,
   includedFolders: [],
   excludedFolders: [],
-  showFps: false
+  showFps: false,
+  // Kill log export folder (vault-relative); "" = `<plugin folder>/exports`
+  exportFolder: ""
 };
 function defaultData() {
   return {
@@ -4285,6 +4310,7 @@ function mergeData(raw) {
     d.progress.lore = Array.isArray(r.progress.lore) ? [...r.progress.lore] : [];
     d.progress.killLog = Array.isArray(r.progress.killLog) ? r.progress.killLog.filter((entry) => entry && typeof entry.type === "string") : [];
   }
+  if (typeof d.settings.exportFolder !== "string") d.settings.exportFolder = "";
   d.settings.includedFolders = normalizeExcludedFolders(d.settings.includedFolders);
   d.settings.excludedFolders = normalizeExcludedFolders(d.settings.excludedFolders);
   if (r.runs && typeof r.runs === "object") {
@@ -4295,6 +4321,72 @@ function mergeData(raw) {
   d.lastMode = ["story", "linear", "arena"].includes(r.lastMode) ? r.lastMode : "story";
   d.run = d.runs[d.lastMode] || null;
   return d;
+}
+
+function exportFolderError(code) {
+  if (code === "plugin") return tr("Эту папку плагина нельзя выбрать: в ней сохранения и архив журнала.");
+  if (code === "config") return tr("Папку настроек Obsidian выбрать нельзя (кроме папки экспорта по умолчанию).");
+  if (code === "absolute") return tr("Нужна папка внутри хранилища: внешние и абсолютные пути не поддерживаются.");
+  if (code === "traversal") return tr("Путь не может содержать «..».");
+  return tr("Недопустимое имя папки.");
+}
+/** Kill log export dialog: format, scope, folder (saved, with reset), path preview; writes only on "Export". */
+// created on first use: tests load the bundle with an obsidian stub that has no Modal
+let KillExportModalClass = null;
+function killExportModal() {
+  return KillExportModalClass || (KillExportModalClass = class extends import_obsidian.Modal {
+  constructor(app, plugin, sets) {
+    super(app);
+    this.plugin = plugin;
+    this.sets = sets || { all: [], filtered: null };
+    this.format = "csv";
+    this.scope = "all";
+    this.folder = plugin.data.settings.exportFolder || "";
+    this.busy = false;
+  }
+  onOpen() { this.draw(); }
+  rows() { return this.scope === "filtered" && this.sets.filtered ? this.sets.filtered : this.sets.all; }
+  draw() {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.setTitle?.(tr("Экспорт журнала убийств"));
+    new import_obsidian.Setting(contentEl).setName(tr("Формат")).addDropdown((d) => d.addOption("csv", "CSV").addOption("json", "JSON").setValue(this.format).onChange((v) => { this.format = v; this.draw(); }));
+    new import_obsidian.Setting(contentEl).setName(tr("Что экспортировать")).addDropdown((d) => {
+      d.addOption("all", tr`Вся история (${this.sets.all.length})`);
+      if (this.sets.filtered) d.addOption("filtered", tr`Только найденное (${this.sets.filtered.length})`);
+      d.setValue(this.scope).onChange((v) => { this.scope = v; this.draw(); });
+    });
+    const chk = HV_KILLS.exportFolder(this.folder, { configDir: this.app.vault.configDir, pluginDir: this.plugin.pluginDir() });
+    new import_obsidian.Setting(contentEl).setName(tr("Папка"))
+      .setDesc(tr("Папка внутри хранилища. Пусто — папка exports плагина."))
+      .addText((t) => { t.setPlaceholder(`${this.plugin.pluginDir()}/exports`).setValue(this.folder); t.inputEl.onchange = () => { this.folder = t.getValue(); this.draw(); }; })
+      .addButton((b) => b.setButtonText(tr("По умолчанию")).onClick(() => { this.folder = ""; this.draw(); }));
+    const ext = this.format === "csv" ? "csv" : "json";
+    const prev = contentEl.createEl("p", { cls: chk.ok ? "vs-muted" : "mod-warning" });
+    prev.textContent = chk.ok ? tr`Файл: ${chk.path}/${HV_KILLS.exportBaseName()}.${ext} (существующие файлы не перезаписываются)` : exportFolderError(chk.error);
+    this.errEl = contentEl.createEl("p", { cls: "mod-warning" });
+    new import_obsidian.Setting(contentEl)
+      .addButton((b) => b.setButtonText(tr("Отмена")).onClick(() => this.close()))
+      .addButton((b) => {
+        b.setButtonText(tr("Экспортировать")).setCta().setDisabled(!chk.ok || this.busy).onClick(() => { void this.run(b); });
+      });
+  }
+  async run(b) {
+    if (this.busy) return;
+    this.busy = true; b.setDisabled(true); this.errEl.textContent = "";
+    try {
+      const res = await this.plugin.writeKillExport(this.format, this.rows(), this.folder);
+      this.plugin.data.settings.exportFolder = HV_KILLS.exportFolder(this.folder, { configDir: this.app.vault.configDir, pluginDir: this.plugin.pluginDir() }).isDefault ? "" : res.folder;
+      await this.plugin.saveData(this.plugin.data);
+      this.close();
+      this.plugin.showExportDone(res);
+    } catch (e) {
+      this.busy = false; b.setDisabled(false);
+      this.errEl.textContent = tr`Не удалось сохранить: ${e && e.message || e}`;
+    }
+  }
+  onClose() { this.contentEl.empty(); }
+});
 }
 
 // src/main.ts
@@ -4337,7 +4429,7 @@ var ShardsView = class extends import_obsidian.ItemView {
       onKill: (entry) => this.plugin.kills?.add(entry) || null,
       killArchive: () => this.plugin.kills,
       onClearKills: (o) => this.plugin.clearKills(o),
-      onExportKills: (format, rows) => this.plugin.exportKills(format, rows)
+      onExportKills: (sets) => this.plugin.exportKills(sets)
     });
   }
   applySettings(s) {
@@ -4365,7 +4457,7 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
     this.data = mergeData(await this.loadData());
     if (ensureRunIds(this.data)) this.requestSave();
     // Kill history archive (Stage IV-A.5B): the old list in data.json is copied once (verified) and kept as it was.
-    this.kills = await new HV_KILLS.KillArchive(this.app.vault.adapter, this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`).open();
+    this.kills = await new HV_KILLS.KillArchive(this.app.vault.adapter, this.pluginDir()).open();
     this.kills.migrateLegacy(this.data.progress.killLog).catch((e) => console.warn("[HELLVAULT] Kill log migration", e));
     for (const event of ["create", "delete"]) {
       this.registerEvent(this.app.vault.on(event, () => this.invalidateNoteIndex()));
@@ -4447,15 +4539,37 @@ var VaultShardsPlugin = class extends import_obsidian.Plugin {
     new import_obsidian.Notice(tr`Удалено записей журнала: ${n}`);
     return n;
   }
-  async exportKills(format, rows) {
-    const day = new Date().toISOString().slice(0, 10);
-    const enemy = (t) => EDEF[t]?.name || t;
-    const text = format === "csv" ? HV_KILLS.toCSV(rows, enemy) : JSON.stringify(rows.map((e) => ({ at: e.at != null ? new Date(e.at).toISOString() : null, runTimeS: e.time, enemy: enemy(e.type), type: e.type, note: e.noteName, path: e.notePath, mode: e.mode, player: e.player })), null, 1);
-    const path = (0, import_obsidian.normalizePath)(`HELLVAULT kill log ${day}.${format}`);
-    const existing = this.app.vault.getAbstractFileByPath(path);
-    if (existing instanceof import_obsidian.TFile) await this.app.vault.modify(existing, text);
-    else await this.app.vault.create(path, text);
-    new import_obsidian.Notice(tr`Журнал сохранён в «${path}» (${rows.length} записей)`);
+  /** Plugin folder (vault-relative), where the saves and the kill archive live. */
+  pluginDir() {
+    return this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+  }
+  /** Kill log export: opens the dialog (sets = { all, filtered }). */
+  exportKills(sets) {
+    new (killExportModal())(this.app, this, sets).open();
+  }
+  /**
+   * Writes one export file; never overwrites and never reports success before the file was read back.
+   * Local only: nothing is sent to OBSIGAMA or anywhere else.
+   */
+  async writeKillExport(format, rows, folderInput) {
+    const chk = HV_KILLS.exportFolder(folderInput, { configDir: this.app.vault.configDir, pluginDir: this.pluginDir() });
+    if (!chk.ok) throw new Error(exportFolderError(chk.error));
+    const text = HV_KILLS.exportText(format === "csv" ? "csv" : "json", rows, (t) => EDEF[t]?.name || t);
+    const path = await HV_KILLS.writeExport(this.app.vault.adapter, chk.path, HV_KILLS.exportBaseName(), format === "csv" ? "csv" : "json", text);
+    return { path, count: rows.length, folder: chk.path };
+  }
+  showExportDone(res) {
+    const frag = document.createDocumentFragment();
+    const p = document.createElement("div");
+    p.textContent = tr`Журнал сохранён в «${res.path}» (${res.count} записей)`;
+    frag.appendChild(p);
+    const row = document.createElement("div");
+    const button = (label, fn) => { const b = document.createElement("button"); b.textContent = label; b.onclick = (e) => { e.stopPropagation(); fn(); }; row.appendChild(b); };
+    const full = this.app.vault.adapter.getFullPath?.(res.path) || res.path;
+    if (typeof this.app.showInFolder === "function") button(tr("Открыть папку"), () => { try { this.app.showInFolder(res.path); } catch (e) { console.warn(e); } });
+    if (navigator?.clipboard?.writeText) button(tr("Копировать путь"), () => { void navigator.clipboard.writeText(full); });
+    frag.appendChild(row);
+    new import_obsidian.Notice(frag, 12000);
   }
   async openNote(path) {
     const file = this.app.vault.getAbstractFileByPath(path);

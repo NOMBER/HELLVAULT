@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased: Kill Log export dialog, run accounting checks (draft, Stage IV-A.6)
+
+- **Export dialog** (Kill Log → "Export…"): CSV or JSON; the whole history (default) or only the current search
+  results; folder: by default `<plugin folder>/exports` (inside `.obsidian`), or any folder inside the vault; the
+  choice is saved and can be reset to the default. The dialog shows the file path before writing.
+- Exports never overwrite: every export gets a time-stamped name, a second one in the same second gets " (2)". Before
+  this, a second export on the same day replaced the first one (reproduced).
+- CSV cells that start with `=`, `+`, `-`, `@`, tab or CR get a leading apostrophe so a spreadsheet does not run them as
+  formulas (before: a note named `=HYPERLINK(...)` was written as a live formula).
+- The success notice appears only after the file was written and read back, with the exact path, the count and the
+  buttons "Open folder" / "Copy path". Folders outside the vault, `..`, the plugin folder itself (saves, kill archive)
+  and the rest of the config folder are refused. Exports are local only; nothing is sent to OBSIGAMA.
+- Run accounting checked through the real game methods (arena death, story/linear respawn, wins, closing, "Start
+  over"); no defect found. Semantics: `docs/RUN_ACCOUNTING.md`.
+
 ## Unreleased: OBSIGAMA SDK 0.2.3 (draft)
 
 - Connecting HELLVAULT to an ObsiGama account no longer sends this device's totals to it. On a shared device account B

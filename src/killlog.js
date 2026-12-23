@@ -339,11 +339,70 @@ var HV_KILLS = (() => {
     if (unknown.length) groups.push({ day: null, items: unknown });
     return groups;
   }
+  /** CSV cell: a text that a spreadsheet would run as a formula (=, +, -, @, tab, CR first) gets a leading apostrophe. */
+  function csvCell(v) {
+    let s = v == null ? "" : String(v);
+    if (typeof v !== "number" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[",\n\r;]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
   function toCSV(list, enemyName = (t) => t) {
-    const esc = (v) => { const s = v == null ? "" : String(v); return /[",\n;]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const esc = csvCell;
     const rows = [["date_utc", "local_day", "run_time_s", "enemy", "note", "mode", "player"].join(",")];
     for (const e of list) rows.push([e.at != null ? new Date(e.at).toISOString() : "", dayKey(e.at) || "", e.time ?? "", enemyName(e.type), e.noteName || "", e.mode || "", e.player || ""].map(esc).join(","));
     return rows.join("\n") + "\n";
   }
-  return { KillArchive, query, groupByDay, dayKey, toCSV, clean, legacyId, SHARD_MAX, validAt };
+  // ---------- Export (IV-A.6) ----------
+  /**
+   * Checks and normalises the export folder (vault-relative). "" = the default `<pluginDir>/exports`.
+   * Refused: absolute paths, "..", control characters, the plugin folder itself and its other subfolders (saves,
+   * kill archive), and anything else inside the config folder. Returns { ok, path } or { ok: false, error }.
+   */
+  function exportFolder(input, ctx) {
+    const def = ctx.pluginDir.replace(/\/+$/, "") + "/exports";
+    let s = typeof input === "string" ? input.trim() : "";
+    if (!s) return { ok: true, path: def, isDefault: true };
+    if (/[\u0000-\u001f]/.test(s)) return { ok: false, error: "control" };
+    s = s.replace(/\\/g, "/");
+    if (/^\//.test(s) || /^[A-Za-z]:/.test(s) || /^~/.test(s)) return { ok: false, error: "absolute" };
+    const parts = s.split("/").filter((p) => p && p !== ".");
+    if (parts.some((p) => p === "..")) return { ok: false, error: "traversal" };
+    if (!parts.length) return { ok: true, path: def, isDefault: true };
+    const path = parts.join("/");
+    const cfg = ctx.configDir.replace(/\/+$/, "");
+    const plug = ctx.pluginDir.replace(/\/+$/, "");
+    if (path === def || path.startsWith(def + "/")) return { ok: true, path, isDefault: path === def };
+    if (path === plug || path.startsWith(plug + "/")) return { ok: false, error: "plugin" };
+    if (path === cfg || path.startsWith(cfg + "/")) return { ok: false, error: "config" };
+    return { ok: true, path, isDefault: false };
+  }
+  /** File name for an export made at `at`: `HELLVAULT kill log 2026-12-23 14-05-09.csv` (local time). */
+  function exportBaseName(at = Date.now()) {
+    const d = new Date(at); const p = (n) => String(n).padStart(2, "0");
+    return `HELLVAULT kill log ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+  }
+  /**
+   * Writes an export without ever overwriting: creates the folder chain, picks a free name (" (2)", " (3)"…), writes,
+   * then reads the file back. Resolves with the path only after the read-back matched; throws otherwise.
+   */
+  async function writeExport(adapter, folder, base, ext, text) {
+    let cur = "";
+    for (const part of folder.split("/")) {
+      cur = cur ? cur + "/" + part : part;
+      if (!(await adapter.exists(cur))) await adapter.mkdir(cur);
+    }
+    let path = `${folder}/${base}.${ext}`;
+    for (let i = 2; await adapter.exists(path); i++) {
+      if (i > 999) throw new Error("no free file name");
+      path = `${folder}/${base} (${i}).${ext}`;
+    }
+    await adapter.write(path, text);
+    const back = await adapter.read(path);
+    if (back !== text) throw new Error("the written file could not be verified");
+    return path;
+  }
+  function exportText(format, rows, enemyName = (t) => t) {
+    if (format === "csv") return toCSV(rows, enemyName);
+    return JSON.stringify(rows.map((e) => ({ at: e.at != null ? new Date(e.at).toISOString() : null, runTimeS: e.time, enemy: enemyName(e.type), type: e.type, note: e.noteName, path: e.notePath, mode: e.mode, player: e.player })), null, 1);
+  }
+  return { KillArchive, query, groupByDay, dayKey, toCSV, csvCell, clean, legacyId, SHARD_MAX, validAt, exportFolder, exportBaseName, writeExport, exportText };
 })();
