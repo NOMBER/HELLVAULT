@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased: Stage IV-A.7 Release Candidate (SDK 0.2.4, visual export folder picker, resume run time)
+
+- **OBSIGAMA SDK 0.2.4:** vendored byte-identically from ObsiGama #1 (`SHA256SUMS`); supports per-account achievement unlocks on shared devices.
+- **Kill Log export folder picker:** added "Browse…" (uses desktop system folder dialog when supported, keeping the in-vault write boundary) and built-in "Vault folders" picker (`FuzzySuggestModal`), alongside manual path input and "Default".
+- **Run accounting:** fixed `Game.resume()` (resuming a saved run via Escape after restart) to re-attach the active run id so play time is attributed to the finished session; omitted zero `playtime_ms` stat deltas.
+
 ## Unreleased: Kill Log export dialog, run accounting checks (draft, Stage IV-A.6)
 
 - **Export dialog** (Kill Log → "Export…"): CSV or JSON; the whole history (default) or only the current search
