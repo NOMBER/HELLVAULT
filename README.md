@@ -86,3 +86,8 @@ The original game is maintained as the existing bundled JavaScript in `src/hellv
 <p align="center">License: <a href="LICENSE">MIT</a></p>
 
 <p align="center"><a href="https://nomberobsidian.github.io">🌐 Author's website</a> &nbsp;·&nbsp; <a href="https://donatre.github.io">💜 Support the project</a></p>
+
+## Compatibility & Upgrading (1.3.0)
+
+- Recommended hub: **ObsiGama `2.0.0`** (`https://github.com/NOMBER/ObsiGama`) with embedded **SDK `0.2.4`** (byte-identical across ObsiGama `2.0.0`, HELLVAULT `1.3.0`, and Mini Old Games `1.3.0`).
+- **Upgrading from 1.2.0 or earlier:** replace only `main.js`, `manifest.json`, and `styles.css` inside `<vault>/.obsidian/plugins/vault-shards/`. Keep `data.json`, `kills/`, `obsigama-sync.json`, and `obsigama-runs.json` untouched so your saves, Kill Log archive, achievements, and sync queue are preserved.

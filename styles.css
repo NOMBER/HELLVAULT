@@ -126,3 +126,12 @@
 .vs-panel button.vs-btn.vs-primary { background: linear-gradient(180deg, #8b5cf6, #6d28d9); border-color: #c4b5fd; }
 .vs-panel button.vs-btn.vs-danger { background: rgba(190, 18, 60, .6); border-color: #fb7185; }
 .vs-panel button.vs-link { background: transparent; border: 0; border-bottom: 1px dotted currentColor; color: #e9d5ff; box-shadow: none; height: auto; padding: 0; }
+.vs-kill-tabs { flex-wrap: wrap; margin-bottom: 8px; }
+.vs-kill-filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }
+.vs-kill-filters .vs-input, .vs-kill-clear .vs-input { padding: 5px 8px; border-radius: 6px; background: rgba(0, 0, 0, .35); color: #ede4ff; border: 1px solid rgba(168, 85, 247, .45); font-size: 13px; }
+.vs-kill-day { margin-top: 8px; padding: 4px 2px; color: #c4b5fd; font-weight: bold; font-size: 13px; border-bottom: 1px solid rgba(168, 85, 247, .3); }
+.vs-kill-clock { color: #ede4ff; font-variant-numeric: tabular-nums; }
+.vs-kill-mode { color: #93c5fd; font-size: 12px; }
+.vs-kill-clear { padding: 10px; border: 1px solid rgba(248, 113, 113, .5); border-radius: 8px; background: rgba(60, 0, 10, .25); }
+.vs-danger { border-color: rgba(248, 113, 113, .8) !important; color: #fecaca !important; }
+.vs-muted { color: #a1a1aa; font-size: 12px; }
