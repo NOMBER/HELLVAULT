@@ -103,3 +103,25 @@ test("export stays local and the Kill Log can still be cleared after restarts", 
   assert.equal((await k.all()).length, 0);
   assert.equal([...a.files.keys()].filter((f) => f.includes("/exports/")).length, 1, "the export file is not touched by clearing");
 });
+
+test("IV-A.7 2.1: vaultSubpath keeps system dialog selection inside the vault (POSIX and Windows)", () => {
+  assert.deepEqual(K.vaultSubpath("/Users/me/Vault", "/Users/me/Vault/Exports/Kills"), { ok: true, path: "Exports/Kills" });
+  assert.deepEqual(K.vaultSubpath("/Users/me/Vault/", "/Users/me/Vault"), { ok: true, path: "" });
+  assert.deepEqual(K.vaultSubpath("/Users/me/Vault", "/Users/me/Other"), { ok: false, error: "outside" });
+  assert.deepEqual(K.vaultSubpath("/Users/me/Vault", "/Users/me/Vault2/sub"), { ok: false, error: "outside" });
+  assert.deepEqual(K.vaultSubpath("C:\\Vault", "c:\\vault\\Games\\HV"), { ok: true, path: "Games/HV" });
+  assert.deepEqual(K.vaultSubpath("C:\\Vault", "D:\\Other"), { ok: false, error: "outside" });
+});
+
+test("IV-A.7 2.1: listVaultFolders returns only valid in-vault folders and excludes configDir/pluginDir", () => {
+  const files = [
+    { path: "/", children: [] },
+    { path: "Exports", children: [] },
+    { path: "Games/HELLVAULT", children: [] },
+    { path: ".obsidian", children: [] },
+    { path: ".obsidian/plugins/vault-shards", children: [] },
+    { path: "note.md" }, // not a folder (no children array)
+  ];
+  const list = K.listVaultFolders(files, { configDir: ".obsidian", pluginDir: ".obsidian/plugins/vault-shards" });
+  assert.deepEqual(list, ["Exports", "Games/HELLVAULT"]);
+});

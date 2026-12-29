@@ -352,10 +352,11 @@ export class HellvaultObsigama {
       if (!id) { this.currentRun = null; return; }
       const m = modeOf(mode, saved);
       const e = this.entry(id, m);
+      const already = this.currentRun === id && e.state === "open";
       if (saved && (m === "arena" ? saved.ended : saved.won) && e.state === "open") e.state = "final"; // already counted
       e.at = Date.now();
       this.currentRun = id;
-      this.saveRunLog().catch(() => {});
+      if (!already) this.saveRunLog().catch(() => {});
     } catch (e) {
       console.warn("[HELLVAULT] OBSIGAMA run view", e);
     }
@@ -485,7 +486,7 @@ export class HellvaultObsigama {
       activeMs -= 14_400_000;
     }
     const totalMs = msOf(run.time);
-    const stats: Record<string, number> = { runs: 1, playtime_ms: activeMs };
+    const stats: Record<string, number> = activeMs > 0 ? { runs: 1, playtime_ms: activeMs } : { runs: 1 };
     const scores: Record<string, number> = {};
     if (kind === "arena") {
       stats.arena_runs = 1;

@@ -113,3 +113,32 @@ test("Start over: one abandoned run; starting over an untouched run adds nothing
   assert.equal(sessions(b), "35000");
   b.client.destroy();
 });
+
+test("IV-A.7 2.2: resuming a saved story run after restart via resume() (Escape) attributes active time and counts +1 run on win()", async () => {
+  const v = fakeVault();
+  const d = context.mergeData(null);
+  let b = await H().init(pluginFor(v), d);
+  let g = headless(d, b);
+  g.startMode("story", true);
+  play(g, b, 25); g.run.time = 25; g.persist();
+  b.flushActiveTime(); await settle();
+  const savedRunId = g.run.runId;
+  b.client.destroy();
+
+  // Simulate Obsidian restart: view opens at startup (startup=true -> currentRun=null), then player presses Escape -> resume()
+  b = await H().init(pluginFor(v), d);
+  g = headless(d, b);
+  g.mode = "story"; g.world = { start: { x: 2, y: 2, a: 0 }, grid: new Uint8Array(64 * 64), anchors: [] };
+  g.loadRun(d.runs.story);
+  g.noteRunView("story", d.runs.story, true);
+  g.resume(); // must re-attach currentRun!
+  play(g, b, 35); g.run.time = 60;
+  g.win();
+  await settle();
+  assert.equal(g.run.runId, savedRunId);
+  assert.equal(sessions(b), "60000", "both pre-restart (25s) and post-resume (35s) active time counted in one session");
+  // Re-calling win() does not add a second session
+  g.win(); await settle();
+  assert.equal(sessions(b), "60000");
+  b.client.destroy();
+});

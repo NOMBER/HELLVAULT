@@ -1368,6 +1368,11 @@ var EN_RUNTIME = {
   "Папка": "Folder",
   "Папка внутри хранилища. Пусто — папка exports плагина.": "A folder inside the vault. Empty: the plugin's exports folder.",
   "По умолчанию": "Default",
+  "Выбрать…": "Browse…",
+  "Папки хранилища": "Vault folders",
+  "Выберите папку внутри хранилища": "Choose a folder inside the vault",
+  "По умолчанию (папка exports плагина)": "Default (plugin exports folder)",
+  "Выбранная папка находится вне хранилища: запись за пределы хранилища запрещена.": "The selected folder is outside the vault: writing outside the vault is not allowed.",
   "Файл: {0}/{1}.{2} (существующие файлы не перезаписываются)": "File: {0}/{1}.{2} (existing files are never overwritten)",
   "Экспортировать": "Export",
   "Не удалось сохранить: {0}": "Could not save: {0}",
@@ -3759,6 +3764,7 @@ var Game = class {
       this.data.run = this.snapshot();
       this.persist();
     }
+    if (this.run?.runId) this.noteRunView(this.mode, this.data.runs[this.mode] || this.data.run, false);
     this.zone = -1;
     this.sfx.unlock();
     this.music?.start(this.mode);
@@ -4332,6 +4338,71 @@ function exportFolderError(code) {
 }
 /** Kill log export dialog: format, scope, folder (saved, with reset), path preview; writes only on "Export". */
 // created on first use: tests load the bundle with an obsidian stub that has no Modal
+function getElectronDialog() {
+  try {
+    const req = typeof window !== "undefined" && typeof window.require === "function" ? window.require : (typeof require === "function" ? require : null);
+    if (!req) return null;
+    try { const r = req("@electron/remote"); if (r?.dialog?.showOpenDialog) return r.dialog; } catch { /* ignore */ }
+    try { const e = req("electron"); if (e?.remote?.dialog?.showOpenDialog) return e.remote.dialog; } catch { /* ignore */ }
+  } catch { /* ignore */ }
+  return null;
+}
+function hasSystemFolderDialog(app) {
+  try {
+    return !!getElectronDialog() && typeof app?.vault?.adapter?.getBasePath === "function" && !!app.vault.adapter.getBasePath();
+  } catch { return false; }
+}
+async function pickSystemFolder(app, pluginDir, currentFolder) {
+  const dialog = getElectronDialog();
+  const basePath = typeof app?.vault?.adapter?.getBasePath === "function" ? app.vault.adapter.getBasePath() : null;
+  if (!dialog || !basePath) return { unsupported: true };
+  try {
+    const cur = HV_KILLS.exportFolder(currentFolder || "", { configDir: app.vault.configDir, pluginDir });
+    const defaultPath = cur.ok && !cur.isDefault ? basePath + "/" + cur.path : basePath;
+    const res = await dialog.showOpenDialog({ properties: ["openDirectory", "createDirectory"], defaultPath });
+    if (!res || res.canceled || !Array.isArray(res.filePaths) || !res.filePaths[0]) return { canceled: true };
+    const sub = HV_KILLS.vaultSubpath(basePath, res.filePaths[0]);
+    if (!sub.ok) return { ok: false, error: "outside" };
+    if (!sub.path) return { ok: true, path: "" };
+    const chk = HV_KILLS.exportFolder(sub.path, { configDir: app.vault.configDir, pluginDir });
+    if (!chk.ok) return { ok: false, error: chk.error };
+    return { ok: true, path: chk.isDefault ? "" : chk.path };
+  } catch {
+    return { unsupported: true };
+  }
+}
+let VaultFolderModalClass = null;
+function vaultFolderModal() {
+  if (VaultFolderModalClass) return VaultFolderModalClass;
+  if (typeof import_obsidian.FuzzySuggestModal === "function") {
+    return (VaultFolderModalClass = class extends import_obsidian.FuzzySuggestModal {
+      constructor(app, folders, onPick) {
+        super(app);
+        this.items = ["", ...folders];
+        this.onPick = onPick;
+        this.setPlaceholder?.(tr("Выберите папку внутри хранилища"));
+      }
+      getItems() { return this.items; }
+      getItemText(item) { return item || tr("По умолчанию (папка exports плагина)"); }
+      onChooseItem(item) { this.onPick(item); }
+    });
+  }
+  if (typeof import_obsidian.Modal === "function") {
+    return (VaultFolderModalClass = class extends import_obsidian.Modal {
+      constructor(app, folders, onPick) { super(app); this.items = ["", ...folders]; this.onPick = onPick; }
+      onOpen() {
+        this.contentEl.empty();
+        this.setTitle?.(tr("Выберите папку внутри хранилища"));
+        for (const item of this.items) {
+          new import_obsidian.Setting(this.contentEl).setName(item || tr("По умолчанию (папка exports плагина)"))
+            .addButton((b) => b.setButtonText(tr("Выбрать…")).onClick(() => { this.onPick(item); this.close(); }));
+        }
+      }
+      onClose() { this.contentEl.empty(); }
+    });
+  }
+  return null;
+}
 let KillExportModalClass = null;
 function killExportModal() {
   return KillExportModalClass || (KillExportModalClass = class extends import_obsidian.Modal {
@@ -4357,10 +4428,15 @@ function killExportModal() {
       d.setValue(this.scope).onChange((v) => { this.scope = v; this.draw(); });
     });
     const chk = HV_KILLS.exportFolder(this.folder, { configDir: this.app.vault.configDir, pluginDir: this.plugin.pluginDir() });
-    new import_obsidian.Setting(contentEl).setName(tr("Папка"))
+    const sysAvail = hasSystemFolderDialog(this.app);
+    const folderSet = new import_obsidian.Setting(contentEl).setName(tr("Папка"))
       .setDesc(tr("Папка внутри хранилища. Пусто — папка exports плагина."))
       .addText((t) => { t.setPlaceholder(`${this.plugin.pluginDir()}/exports`).setValue(this.folder); t.inputEl.onchange = () => { this.folder = t.getValue(); this.draw(); }; })
-      .addButton((b) => b.setButtonText(tr("По умолчанию")).onClick(() => { this.folder = ""; this.draw(); }));
+      .addButton((b) => b.setButtonText(tr("Выбрать…")).onClick(() => { void this.browse(sysAvail); }));
+    if (sysAvail) {
+      folderSet.addButton((b) => b.setButtonText(tr("Папки хранилища")).onClick(() => { this.pickInVault(); }));
+    }
+    folderSet.addButton((b) => b.setButtonText(tr("По умолчанию")).onClick(() => { this.folder = ""; this.draw(); }));
     const ext = this.format === "csv" ? "csv" : "json";
     const prev = contentEl.createEl("p", { cls: chk.ok ? "vs-muted" : "mod-warning" });
     prev.textContent = chk.ok ? tr`Файл: ${chk.path}/${HV_KILLS.exportBaseName()}.${ext} (существующие файлы не перезаписываются)` : exportFolderError(chk.error);
@@ -4370,6 +4446,24 @@ function killExportModal() {
       .addButton((b) => {
         b.setButtonText(tr("Экспортировать")).setCta().setDisabled(!chk.ok || this.busy).onClick(() => { void this.run(b); });
       });
+  }
+  async browse(useSystem) {
+    if (!useSystem) { this.pickInVault(); return; }
+    const res = await pickSystemFolder(this.app, this.plugin.pluginDir(), this.folder);
+    if (res.unsupported) { this.pickInVault(); return; }
+    if (res.canceled) return;
+    if (!res.ok) {
+      if (this.errEl) this.errEl.textContent = res.error === "outside" ? tr("Выбранная папка находится вне хранилища: запись за пределы хранилища запрещена.") : exportFolderError(res.error);
+      return;
+    }
+    this.folder = res.path;
+    this.draw();
+  }
+  pickInVault() {
+    const folders = HV_KILLS.listVaultFolders(this.app.vault.getAllLoadedFiles?.(), { configDir: this.app.vault.configDir, pluginDir: this.plugin.pluginDir() });
+    const Cls = vaultFolderModal();
+    if (!Cls) return;
+    new Cls(this.app, folders, (picked) => { this.folder = picked; this.draw(); }).open();
   }
   async run(b) {
     if (this.busy) return;

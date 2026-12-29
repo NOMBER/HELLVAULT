@@ -404,5 +404,36 @@ var HV_KILLS = (() => {
     if (format === "csv") return toCSV(rows, enemyName);
     return JSON.stringify(rows.map((e) => ({ at: e.at != null ? new Date(e.at).toISOString() : null, runTimeS: e.time, enemy: enemyName(e.type), type: e.type, note: e.noteName, path: e.notePath, mode: e.mode, player: e.player })), null, 1);
   }
-  return { KillArchive, query, groupByDay, dayKey, toCSV, csvCell, clean, legacyId, SHARD_MAX, validAt, exportFolder, exportBaseName, writeExport, exportText };
+  /**
+   * Converts an absolute path picked in a desktop system dialog to a vault-relative path.
+   * Refuses any path outside the vault root so write boundaries are never expanded.
+   */
+  function vaultSubpath(basePath, pickedPath) {
+    if (typeof basePath !== "string" || typeof pickedPath !== "string") return { ok: false, error: "outside" };
+    const norm = (x) => x.replace(/\\/g, "/").replace(/\/+$/, "");
+    const base = norm(basePath), picked = norm(pickedPath);
+    if (!base || !picked) return { ok: false, error: "outside" };
+    // Case-insensitive prefix check on Windows drive paths (C:/...)
+    const win = /^[A-Za-z]:\//.test(base);
+    const bCmp = win ? base.toLowerCase() : base;
+    const pCmp = win ? picked.toLowerCase() : picked;
+    if (pCmp === bCmp) return { ok: true, path: "" };
+    if (!pCmp.startsWith(bCmp + "/")) return { ok: false, error: "outside" };
+    return { ok: true, path: picked.slice(base.length + 1) };
+  }
+  /** Lists valid in-vault folders from app.vault.getAllLoadedFiles(), excluding configDir and plugin folders. */
+  function listVaultFolders(files, opts) {
+    const out = [];
+    const seen = new Set();
+    for (const f of Array.isArray(files) ? files : []) {
+      if (!f || !Array.isArray(f.children) || typeof f.path !== "string") continue;
+      const p = f.path.replace(/^\/+|\/+$/g, "");
+      if (!p || seen.has(p)) continue;
+      const chk = exportFolder(p, opts);
+      if (chk.ok) { seen.add(p); out.push(chk.path); }
+    }
+    out.sort((a, b) => a.localeCompare(b));
+    return out;
+  }
+  return { KillArchive, query, groupByDay, dayKey, toCSV, csvCell, clean, legacyId, SHARD_MAX, validAt, exportFolder, exportBaseName, writeExport, exportText, vaultSubpath, listVaultFolders };
 })();
