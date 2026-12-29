@@ -79,7 +79,7 @@ HELLVAULT works offline. When note names are enabled, the game indexes Markdown 
 | **M / Tab** | map |
 | **Esc** | pause and menu |
 
-The original game is maintained as the existing bundled JavaScript in `src/hellvault.js`, the original sequenced music is in `src/music.js`, and the OBSIGAMA integration and SDK are TypeScript. Run `npm ci`, then `npm run build` to generate `main.js` and `npm test` to run the checks. The SDK is copied from [ObsiGama](https://github.com/NOMBER/ObsiGama/tree/sdk-v0.1.0/packages/sdk) under its [MIT license](src/obsigama/sdk/LICENSE).
+The original game is maintained as the existing bundled JavaScript in `src/hellvault.js`, the original sequenced music is in `src/music.js`, and the OBSIGAMA integration and SDK are TypeScript. Run `npm ci`, then `npm run build` to generate `main.js` and `npm test` to run the checks. The SDK is copied from [ObsiGama](https://github.com/NOMBER/ObsiGama/blob/71c832007151de855eb04f3a876d95d548e329fe/packages/sdk) under its [MIT license](src/obsigama/sdk/LICENSE).
 
 <p align="center"><b>Your Vault can still be saved. ◆</b></p>
 
