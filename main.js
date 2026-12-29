@@ -39,7 +39,7 @@ var HELLVAULT_OBSIGAMA = (() => {
   var PLATFORM_READY_EVENT = "obsigama:ready";
   var PLATFORM_UNLOAD_EVENT = "obsigama:unload";
   var PROTOCOL_VERSION = 1;
-  var SDK_VERSION = "0.2.3";
+  var SDK_VERSION = "0.2.4";
   var FEATURE_BATCHED_EVENTS = "batched-events";
   var FEATURE_LINK_CHOICES = "link-choices";
 
@@ -713,9 +713,12 @@ var HELLVAULT_OBSIGAMA = (() => {
     unlockAchievement(id) {
       this.safe(() => {
         const at = this.now();
-        if (!applyAchievement(this.state, this.manifest, id, at)) return;
-        this.queue([{ idem: newIdem(at), at, type: "achievement", payload: { id, unlockedAt: at } }]);
-        this.emit("achievement", { id, source: "local" });
+        const owner = this.accountForNewEvents();
+        const freshForOwner = owner != null && !this.state.accounts[owner]?.achievements[id] && !!findAchievement(this.manifest, id);
+        const freshGlobal = applyAchievement(this.state, this.manifest, id, at);
+        if (!freshGlobal && !freshForOwner) return;
+        this.queue([{ idem: newIdem(at), at, type: "achievement", payload: { id, unlockedAt: at } }], owner);
+        if (freshGlobal) this.emit("achievement", { id, source: "local" });
         this.saveSoon();
       });
     }
@@ -767,11 +770,14 @@ var HELLVAULT_OBSIGAMA = (() => {
             if (applyScore(this.state, this.manifest, lb, v, at) !== "invalid") ev.push({ idem: k, at, type: "score", payload: { lb, value: v } });
             else this.log(`[OBSIGAMA SDK] invalid score for "${lb}"`);
           }
+          const owner = acct !== void 0 ? acct : this.accountForNewEvents();
           for (const id of achs) {
             const k = key();
-            if (applyAchievement(this.state, this.manifest, id, at)) {
+            const freshForOwner = owner != null && !this.state.accounts[owner]?.achievements[id] && !!findAchievement(this.manifest, id);
+            const freshGlobal = applyAchievement(this.state, this.manifest, id, at);
+            if (freshGlobal || freshForOwner) {
               ev.push({ idem: k, at, type: "achievement", payload: { id, unlockedAt: at } });
-              this.emit("achievement", { id, source: "local" });
+              if (freshGlobal) this.emit("achievement", { id, source: "local" });
             }
           }
           if (op) for (const e of ev) e.ops = [op];
