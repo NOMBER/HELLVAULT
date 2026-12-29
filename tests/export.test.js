@@ -105,12 +105,13 @@ test("export stays local and the Kill Log can still be cleared after restarts", 
 });
 
 test("IV-A.7 2.1: vaultSubpath keeps system dialog selection inside the vault (POSIX and Windows)", () => {
-  assert.deepEqual(K.vaultSubpath("/Users/me/Vault", "/Users/me/Vault/Exports/Kills"), { ok: true, path: "Exports/Kills" });
-  assert.deepEqual(K.vaultSubpath("/Users/me/Vault/", "/Users/me/Vault"), { ok: true, path: "" });
-  assert.deepEqual(K.vaultSubpath("/Users/me/Vault", "/Users/me/Other"), { ok: false, error: "outside" });
-  assert.deepEqual(K.vaultSubpath("/Users/me/Vault", "/Users/me/Vault2/sub"), { ok: false, error: "outside" });
-  assert.deepEqual(K.vaultSubpath("C:\\Vault", "c:\\vault\\Games\\HV"), { ok: true, path: "Games/HV" });
-  assert.deepEqual(K.vaultSubpath("C:\\Vault", "D:\\Other"), { ok: false, error: "outside" });
+  const eq = (a, b) => assert.equal(JSON.stringify(a), JSON.stringify(b));
+  eq(K.vaultSubpath("/Users/me/Vault", "/Users/me/Vault/Exports/Kills"), { ok: true, path: "Exports/Kills" });
+  eq(K.vaultSubpath("/Users/me/Vault/", "/Users/me/Vault"), { ok: true, path: "" });
+  eq(K.vaultSubpath("/Users/me/Vault", "/Users/me/Other"), { ok: false, error: "outside" });
+  eq(K.vaultSubpath("/Users/me/Vault", "/Users/me/Vault2/sub"), { ok: false, error: "outside" });
+  eq(K.vaultSubpath("C:\\Vault", "c:\\vault\\Games\\HV"), { ok: true, path: "Games/HV" });
+  eq(K.vaultSubpath("C:\\Vault", "D:\\Other"), { ok: false, error: "outside" });
 });
 
 test("IV-A.7 2.1: listVaultFolders returns only valid in-vault folders and excludes configDir/pluginDir", () => {
@@ -123,5 +124,5 @@ test("IV-A.7 2.1: listVaultFolders returns only valid in-vault folders and exclu
     { path: "note.md" }, // not a folder (no children array)
   ];
   const list = K.listVaultFolders(files, { configDir: ".obsidian", pluginDir: ".obsidian/plugins/vault-shards" });
-  assert.deepEqual(list, ["Exports", "Games/HELLVAULT"]);
+  assert.equal(JSON.stringify(list), JSON.stringify(["Exports", "Games/HELLVAULT"]));
 });

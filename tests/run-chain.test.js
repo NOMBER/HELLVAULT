@@ -128,7 +128,7 @@ test("IV-A.7 2.2: resuming a saved story run after restart via resume() (Escape)
   // Simulate Obsidian restart: view opens at startup (startup=true -> currentRun=null), then player presses Escape -> resume()
   b = await H().init(pluginFor(v), d);
   g = headless(d, b);
-  g.mode = "story"; g.world = { start: { x: 2, y: 2, a: 0 }, grid: new Uint8Array(64 * 64), anchors: [] };
+  g.mode = "story"; g.world = vm.runInContext('generateModeWorld("story")', context);
   g.loadRun(d.runs.story);
   g.noteRunView("story", d.runs.story, true);
   g.resume(); // must re-attach currentRun!
